@@ -53,6 +53,8 @@ def build_parser() -> argparse.ArgumentParser:
     doctor = sub.add_parser("doctor", help="show capabilities and environment warnings")
     doctor.add_argument("--settings", action="store_true", help="also print the effective (redacted) config")
     doctor.add_argument("--check", action="store_true", help="actively probe binaries, ASR engine and config")
+    doctor.add_argument("--require-video", action="store_true",
+                        help="probe and exit 1 unless FFmpeg, yt-dlp and local ASR are ready")
     doctor.add_argument("--online", action="store_true",
                         help="with --check, also verify remote LLM/Bilibili credentials over the network")
 
@@ -124,8 +126,16 @@ def dispatch(args) -> None:
                   "data_dir": str(settings.data_dir)}
         if args.settings:
             result["settings"] = _redacted(settings)
-        if args.check:
+        if args.check or args.require_video:
             result.update(probe_environment(settings, online=args.online))
+        if args.require_video:
+            checks = result["checks"]
+            missing = [name for name in ("ffmpeg", "yt_dlp") if not checks[name]["ok"]]
+            if checks["asr_engine"].get("engine") in (None, "openai"):
+                missing.append("local_asr")
+            result["video_readiness"] = {"ok": not missing, "missing": missing}
+            out(result)
+            return int(bool(missing))
         out(result)
         return
 
@@ -165,7 +175,7 @@ def main() -> int:
         sys.argv.append("serve")  # `python -m vs_core` still starts the server directly
     args = build_parser().parse_args()
     try:
-        dispatch(args)
+        return dispatch(args) or 0
     except VideoSeekError as exc:
         if args.cmd == "mcp":
             print(str(exc), file=sys.stderr)
@@ -180,7 +190,6 @@ def main() -> int:
             return 1
         out({"error": {"code": "internal_error", "message": str(exc)}})
         return 1
-    return 0
 
 
 if __name__ == "__main__":

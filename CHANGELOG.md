@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.4
+
+- 增加 `doctor --require-video` 视频依赖预检，并明确 Agent 部署验收标准。
+
 ## 0.3.3
 
 - README 直接提供 Agent 部署、MCP 接入和验收指令。

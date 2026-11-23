@@ -11,9 +11,9 @@
 ### Agent 执行步骤
 
 1. **确认能启动。** 先进入 README 所在目录，用 Python 3.10 或更新版本执行下方表格里的「导入附带字幕样例」，再运行 `python -m vs_core search "低估值"`。Mac 用 `python3`，Windows 用 `py -3`。预期结果含 `00:00` 和 `01:13` 两处命中。这一步只需要 Python，完成后即可处理已有字幕。
-2. **需要转写时再装本机档。** 用 `python -m vs_core asr-profiles` 查看硬件和推荐方案。按本页「开启本地音视频转写」的命令准备 Python 3.12、FFmpeg 和模型；已有模型先检查有效性再复用。Apple Silicon 走 MLX，Windows 8745H 走 CPU ONNX，RTX 4070 SUPER 走 CUDA。安装要下载数 GiB 时先告知用户占用和来源。
+2. **部署视频能力时，先让本机转写就绪。** 如果任务是部署 VideoClue 或处理视频链接，默认检查并准备本地转写，因为平台字幕可能不可用。仅处理已有字幕时可跳过。 用 `python -m vs_core asr-profiles` 查看硬件和推荐方案。按本页「开启本地音视频转写」的命令准备 Python 3.12、FFmpeg 和模型；已有模型先检查有效性再复用。Apple Silicon 走 MLX，Windows 8745H 走 CPU ONNX，RTX 4070 SUPER 走 CUDA。下载前说明来源和磁盘占用。若用户已授权部署，在客户端权限内继续执行；遇到系统权限或客户端确认时说明阻塞。
 3. **接入当前客户端。** WorkBuddy 用下方表格里的注册命令，迁移已有 VideoClue 安装时加 `--update`。请用户在 WorkBuddy 的「自定义连接器」启用 `videoclue`，安装或切换模型之后也需要重启连接器。连接后调用 `get_status`，然后用 `import_local_file` 导入样例绝对路径并调用 `search_subtitles` 检查。其他 stdio MCP 客户端用 `python workbuddy_setup.py --print-config` 取得绝对路径配置，按客户端格式注册。只有终端功能的 Agent 可直接调用 `python -m vs_core`，也能完成导入、转写、检索和导出。工具参数见 [MCP 工具参考](skills/videoclue/references/mcp_tools.md)。
-4. **验收实际媒体。** 执行 `doctor --check`，核对 FFmpeg 和预期引擎，再用用户提供的音视频绝对路径实际转写。MCP 走 `start_transcribe` → `get_job` → `search_subtitles`，再用 CLI 的 `export` 写出字幕；CLI 走 `transcribe` → `search` → `export`。报告引擎、耗时和至少一个有效时间戳。只有样例字幕时，报告已验证样例，实际音视频转写待测。
+4. **验收实际媒体。** 执行 `doctor --check`，核对 FFmpeg 和预期引擎，再用用户提供的音视频绝对路径实际转写。MCP 走 `start_transcribe` → `get_job` → `search_subtitles`，再用 CLI 的 `export` 写出字幕；CLI 走 `transcribe` → `search` → `export`。报告引擎、耗时和至少一个有效时间戳。只有样例字幕时，仍须检查 ASR 运行时、权重和 FFmpeg；可用本机生成的短语音离线验收。有可用引擎但尚未实际转写时，报告「运行时就绪，转写待实测」。仅样例或 MCP 握手成功时，报告「字幕功能就绪」。B站／YouTube 导入前运行 `python -m vs_core doctor --require-video`。缺少 FFmpeg、yt-dlp 或本地 ASR 时退出码为 1，先补齐再复查。该命令验证依赖，平台链接和实际转写结果单独记录。WorkBuddy 自带 Python 可用于 MCP；如果版本不是 3.12，用独立的 Python 3.12 建立转写环境。
 5. **需要更新模型时再联网。** 调用 `get_asr_profiles` 或 `asr-profiles` 获取本机基线，按 [ASR 选型流程](skills/videoclue/references/asr_selection.md) 核对模型权重、运行时和设备兼容性。用同一段本地录音比较转写和时间戳后，再更新默认配置。
 
 ## 下载后怎么用

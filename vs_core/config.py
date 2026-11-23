@@ -352,6 +352,7 @@ def probe_environment(settings: Settings, online: bool = False) -> dict:
             engine = select_engine(settings, "auto")
             engine.probe()
             record("asr_engine", True, f"selected: {engine.name}; model inference requires a media test")
+            checks["asr_engine"]["engine"] = engine.name
     except Exception as exc:
         detail = exc.context.get("detail") if isinstance(exc, VideoSeekError) else None
         record("asr_engine", False, f"{exc}: {detail}"[:330] if detail else str(exc)[:330])
