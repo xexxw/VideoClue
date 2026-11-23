@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VideoClue</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="mark">▶</span> VideoClue</div>
+  <div class="entry">
+    <input id="url" type="text" placeholder="粘贴 B站 / YouTube / 合集链接，或输入本地字幕文件路径" autocomplete="off">
+    <button id="go" class="primary">解析</button>
+    <label class="opt"><input id="withSummary" type="checkbox"> 同时总结</label>
+    <label class="opt"><input id="force" type="checkbox"> 强制重跑</label>
+  </div>
+  <div id="health" class="health">连接中…</div>
+</header>
+
+<div id="status" class="status"></div>
+
+<main class="layout">
+  <aside class="sidebar">
+    <div class="coll-head">
+      <div>
+        <div class="coll-title" id="collTitle">未选择合集</div>
+        <div class="coll-sub" id="collSub">解析链接后显示视频列表</div>
+      </div>
+      <button id="collapse" class="icon-btn" title="折叠">⌃</button>
+    </div>
+    <div class="coll-actions">
+      <button id="batch" class="primary gradient" disabled>批量总结</button>
+      <button id="sync" class="ghost" title="重新解析并只处理新增视频">订阅 / 增量</button>
+    </div>
+    <div id="videoList" class="video-list"></div>
+    <div class="side-foot">
+      <button id="refresh" class="ghost small">刷新列表</button>
+      <span id="stats"></span>
+    </div>
+  </aside>
+
+  <section class="panel">
+    <div class="tabs">
+      <button class="tab active" data-tab="subs">字幕</button>
+      <button class="tab" data-tab="summary">总结</button>
+      <button class="tab" data-tab="qa">智能问答</button>
+      <span class="tabs-spacer"></span>
+      <button id="export" class="ghost small" disabled>下载 ⤓</button>
+    </div>
+
+    <div class="toolbar" id="toolbar">
+      <label class="slider">字幕分组
+        <input id="groupSize" type="range" min="1" max="10" value="5">
+        <b id="groupVal">5 条</b>
+      </label>
+      <label class="switch">字幕同步
+        <input id="syncToggle" type="checkbox"><span class="track"></span>
+      </label>
+      <input id="search" class="search" type="search" placeholder="搜索字幕…" disabled>
+    </div>
+
+    <div id="playerWrap" class="player-wrap hidden">
+      <iframe id="player" title="视频播放器" allowfullscreen referrerpolicy="no-referrer"></iframe>
+      <button id="closePlayer" class="icon-btn" title="关闭播放器">✕</button>
+    </div>
+
+    <div id="tab-subs" class="tab-body">
+      <div id="subList" class="sub-list"><div class="empty">粘贴链接或导入本地字幕文件开始</div></div>
+    </div>
+
+    <div id="tab-summary" class="tab-body hidden">
+      <div class="summary-actions">
+        <select id="level"><option value="brief">简要</option><option value="balanced" selected>平衡</option><option value="detailed">详细</option></select>
+        <button id="doSummary" class="primary" disabled>生成总结</button>
+        <button id="doBatch" class="ghost" disabled>合集级总结</button>
+      </div>
+      <div id="summaryBox" class="markdown">尚未生成总结</div>
+    </div>
+
+    <div id="tab-qa" class="tab-body hidden">
+      <div id="qaBox" class="markdown">基于带时间戳的字幕片段回答，结论可回溯到原视频时间点。</div>
+      <div class="qa-input">
+        <input id="question" type="text" placeholder="继续智能问答：例如「低估值什么时候会涨」" disabled>
+        <button id="ask" class="primary" disabled>提问</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script src="/app.js"></script>
+</body>
+</html>

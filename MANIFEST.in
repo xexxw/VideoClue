@@ -1,0 +1,11 @@
+include README.md LICENSE CHANGELOG.md START_HERE.md CONTRIBUTING.md SECURITY.md
+include .env.example .gitattributes .gitignore
+include setup.sh setup_asr.py workbuddy_launch.py workbuddy_setup.py
+include *.bat 部署给WorkBuddy.md
+include data/sample.srt
+recursive-include skills *.md
+recursive-include web *.html *.css *.js
+recursive-include tests *.py
+recursive-include .github *.yml *.md
+recursive-include docs *.md
+global-exclude *.py[cod]

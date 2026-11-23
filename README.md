@@ -1,0 +1,75 @@
+# VideoClue · 声迹
+
+把视频和录音变成可检索的时间戳字幕。声迹接受本地音视频、本地字幕以及 B站和 YouTube 链接。平台字幕可用时直接入库，其余音频按配置转写。用 CLI、浏览器或 WorkBuddy 搜索内容、回看时间点、导出字幕，或按字幕总结和问答。
+
+## 交给 WorkBuddy 或其他 Agent 开箱使用
+
+**打开解压后的 VideoClue 目录作为 Agent 的工作区，然后把下面这段话发给它。**
+
+> 读取当前目录的 README.md，按「Agent 执行步骤」部署 VideoClue。先导入内置样例，查找「低估值」并返回时间戳。然后按本机硬件配置本地转写。如果我给了音视频路径，用它验收转写、时间戳检索和字幕导出。告诉我用的是哪个引擎、做过哪些实测，以及客户端是否还需要手动启用连接器。
+
+### Agent 执行步骤
+
+1. **确认能启动。** 先进入 README 所在目录，用 Python 3.10 或更新版本执行下方表格里的「导入附带字幕样例」，再运行 `python -m vs_core search "低估值"`。Mac 用 `python3`，Windows 用 `py -3`。预期结果含 `00:00` 和 `01:13` 两处命中。这一步只需要 Python，完成后即可处理已有字幕。
+2. **需要转写时再装本机档。** 用 `python -m vs_core asr-profiles` 查看硬件和推荐方案。按本页「开启本地音视频转写」的命令准备 Python 3.12、FFmpeg 和模型；已有模型先检查有效性再复用。Apple Silicon 走 MLX，Windows 8745H 走 CPU ONNX，RTX 4070 SUPER 走 CUDA。安装要下载数 GiB 时先告知用户占用和来源。
+3. **接入当前客户端。** WorkBuddy 用下方表格里的注册命令，迁移已有 VideoClue 安装时加 `--update`。请用户在 WorkBuddy 的「自定义连接器」启用 `videoclue`，安装或切换模型之后也需要重启连接器。连接后调用 `get_status`，然后用 `import_local_file` 导入样例绝对路径并调用 `search_subtitles` 检查。其他 stdio MCP 客户端用 `python workbuddy_setup.py --print-config` 取得绝对路径配置，按客户端格式注册。只有终端功能的 Agent 可直接调用 `python -m vs_core`，也能完成导入、转写、检索和导出。工具参数见 [MCP 工具参考](skills/videoclue/references/mcp_tools.md)。
+4. **验收实际媒体。** 执行 `doctor --check`，核对 FFmpeg 和预期引擎，再用用户提供的音视频绝对路径实际转写。MCP 走 `start_transcribe` → `get_job` → `search_subtitles`，再用 CLI 的 `export` 写出字幕；CLI 走 `transcribe` → `search` → `export`。报告引擎、耗时和至少一个有效时间戳。只有样例字幕时，报告已验证样例，实际音视频转写待测。
+5. **需要更新模型时再联网。** 调用 `get_asr_profiles` 或 `asr-profiles` 获取本机基线，按 [ASR 选型流程](skills/videoclue/references/asr_selection.md) 核对模型权重、运行时和设备兼容性。用同一段本地录音比较转写和时间戳后，再更新默认配置。
+
+## 下载后怎么用
+
+解压源码或便携包到长期存放的位置。在终端进入含有本 README 的目录。只处理已有字幕时，Python 3.10+ 即可启动，核心无需安装第三方库。
+
+| 任务 | Apple Silicon Mac | Windows x64 |
+|---|---|---|
+| 导入附带字幕样例 | `python3 -m vs_core import-file data/sample.srt` | `py -3 -m vs_core import-file data/sample.srt` |
+| 浏览器打开字幕库 | `python3 -m vs_core serve` | `py -3 -m vs_core serve` |
+| 注册 WorkBuddy 连接器 | `sh setup.sh` | `py -3 -X utf8 workbuddy_setup.py` |
+
+导入样例后，用 `search "低估值"` 替换第一行命令中的 `import-file data/sample.srt`，验证时间戳检索。浏览器入口为 `http://127.0.0.1:8765`。连接器安装后，在 WorkBuddy 的自定义连接器中启用 `videoclue`。已有安装可加 `--update` 迁移。其他支持 stdio MCP 的客户端可读取 [接入指南](部署给WorkBuddy.md) 获取配置。
+
+### 开启本地音视频转写
+
+先安装原生 Python 3.12 和 FFmpeg。首装需要联网下载对应权重，后续可离线使用。
+
+| 机器 | 安装方式 | 本地模型 |
+|---|---|---|
+| Apple Silicon Mac | `python3.12 setup_asr.py apple-silicon` | Qwen3-ASR 1.7B MLX 8-bit + ForcedAligner |
+| Windows 8745H 核显机 | `py -3.12 setup_asr.py windows-cpu` | Qwen3-ASR 0.6B ONNX INT8，CPU 推理 |
+| Windows RTX 4070 SUPER | 按 [CUDA 安装步骤](docs/asr-profiles.md#windows--rtx-4070-super--cuda) 配置 CrispASR 与驱动 | Qwen3-ASR 1.7B Q8_0 GGUF + ForcedAligner |
+
+Mac 安装脚本只准备 MLX。Windows CPU 方案只下载到运行该命令的 Windows 机器。安装后的检查示例：
+
+```sh
+python3.12 -m vs_core doctor --check
+python3.12 -m vs_core transcribe "/absolute/path/会议录音.m4a" --language zh
+```
+
+Windows 用 `py -3.12`，音频路径请换成 Windows 绝对路径。看到 `doctor` 列出预期引擎后，再检查真实录音是否生成有内容、时间合理的字幕。默认配置、依赖安装及故障排查见 [本地模型配置](docs/asr-profiles.md)。Mac 实测见 [验证记录](docs/validation.md)，两台 Windows 的速度和完整链路需在对应真机验证。
+
+可用 `python -m pip install .` 安装核心 CLI，命令为 `videoclue`。从源码启动时数据默认在 `data/`，通过已安装的 CLI 首次运行时默认在 `~/.videoclue/`。用 `VS_DATA_DIR` 可指向已有字幕数据库目录。
+
+### 调优和诊断
+
+- `transcribe` 默认自动识别语言，单语录音可指定 `--language zh` 或 `en`。媒体文件、语言、实际推理后端及其模型配置一致时会复用字幕。旧库的字幕仍可检索，首次重新导入时会记录模型配置。若在原路径覆盖了权重，可传 `--force` 重跑。
+- `doctor --check --settings` 检查 ffmpeg、yt-dlp、推理运行时和脱敏配置。要确认模型能加载并产出字幕，运行一次实际转写。离线使用已下载的 Hugging Face 模型可设 `HF_HUB_OFFLINE=1`。
+- 音频先提取为 16 kHz 单声道。每个 CLI、Web 或 MCP 服务进程同一时刻处理一份 ASR，工作进程结束后释放模型内存。并行开多个应用进程时，各自会分配推理资源。
+- 只有明确设置 `VS_ASR_API_KEY` 或选择 `VS_ASR_ENGINE=openai` 才启用云 ASR。参照 [.env.example](.env.example) 指定兼容的 endpoint 和模型。设置 `VS_ASR_ENGINE=off` 可仅使用字幕。
+- YouTube 需要可用的 yt-dlp，平台限制可能额外要求 Cookie 或 PO Token。可将 Deno 添加到 PATH，或设置 `VS_YTDLP_JS_RUNTIME=deno:/absolute/path/to/deno` 让桌面客户端找到执行文件。参见 [yt-dlp 对 JavaScript 运行时的说明](https://github.com/yt-dlp/yt-dlp/wiki/EJS)。B站官方字幕可能需要 `VS_BILI_SESSDATA`。网络导入依赖实际可访问性，遇到平台限制仍可导入已有字幕或本地媒体。
+
+## WorkBuddy
+
+客户端注册、升级、迁移和卸载见 [接入指南](部署给WorkBuddy.md)。对 WorkBuddy 说「联网给这台电脑重新选最新本地 ASR」，可触发带硬件诊断、正式权重与运行时核对的选型流程。后台工具立即返回任务 ID，WorkBuddy 可继续轮询，或为总结和问答回填模型结果。Bridge 模式使用 WorkBuddy 当前模型。CLI 或 Web 独立调用总结时可改用 `.env` 中的 OpenAI 兼容 LLM 配置。
+
+```text
+把这段本地录音转为中文字幕，找出提到“试点用量”的时间点。
+导入 data/sample.srt，归纳观点，每条附一个字幕时间戳。
+```
+
+转写结果、字幕和搜索索引存于本地 SQLite。任务 ID 属于当前 MCP 进程，WorkBuddy 重启后可通过 `list_videos` 检查已落库结果，再发起未完成任务。
+
+## 构建与验证
+
+`python -m unittest discover -s tests -t . -v` 运行核心和 MCP 回归。GitHub Actions 配置覆盖 macOS、Windows、Ubuntu 的 Python 3.10/3.12 核心测试和打包。对应的真机与模型运行结果见 [验证记录](docs/validation.md)。开发方式见 [CONTRIBUTING](CONTRIBUTING.md)。安全问题按 [SECURITY](SECURITY.md) 报告。
+
+源码使用 [MIT](LICENSE) 许可。外部工具、模型权重和运行时由使用者按安装文档获取。项目与腾讯 WorkBuddy 各自独立。
