@@ -75,6 +75,30 @@ class ASRSetupTests(unittest.TestCase):
                 self.assertTrue((root / "crispasr" / "cuda.dll").is_file())
                 self.assertFalse((root / "evil.dll").exists())
 
+    def test_cn_mirror_candidates_and_fallback(self):
+        with patch.dict(os.environ, {"VS_MIRROR": "cn", "VS_GITHUB_MIRROR": "https://custom.mirror"}, clear=False):
+            self.assertEqual(setup_asr.resolve_mirror(None), "cn")
+            self.assertEqual(setup_asr.pip_index_args("cn"), ["-i", setup_asr.CN_PIP_INDEX])
+            self.assertEqual(setup_asr.hf_env("cn")["HF_ENDPOINT"], setup_asr.CN_HF_ENDPOINT)
+            urls = setup_asr.github_candidates("https://github.com/org/repo/releases/download/v1/a.zip", "cn")
+            self.assertTrue(urls[0].startswith("https://custom.mirror/https://github.com/"))
+            self.assertEqual(urls[-1], "https://github.com/org/repo/releases/download/v1/a.zip")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "out.bin"
+            calls: list[str] = []
+
+            def flaky_open(url, timeout=120):
+                calls.append(url)
+                if len(calls) == 1:
+                    raise OSError("mirror down")
+                return io.BytesIO(b"payload-ok")
+
+            with patch.object(setup_asr, "urlopen", side_effect=flaky_open):
+                setup_asr.download_file("https://github.com/a/b.zip", dest, mirror="cn")
+            self.assertEqual(dest.read_bytes(), b"payload-ok")
+            self.assertEqual(len(calls), 2)
+
 
 class WorkBuddyReleaseTests(unittest.TestCase):
     def test_installer_preserves_other_connectors_and_rejects_broken_json(self):

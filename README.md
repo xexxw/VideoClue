@@ -99,7 +99,10 @@ python3 -m vs_core serve
 | **自动检测（推荐）** | `python3.12 setup_asr.py auto`（Windows：`py -3.12 setup_asr.py auto`） | 自动匹配 Apple Silicon MLX / NVIDIA CUDA / CPU ONNX |
 | **Apple Silicon Mac** | `python3.12 setup_asr.py apple-silicon` | Qwen3-ASR 1.7B MLX 8-bit + ForcedAligner（词级对齐） |
 | **Windows NVIDIA CUDA（≥6 GB VRAM）** | `py -3.12 setup_asr.py windows-nvidia` | Qwen3-ASR 1.7B Q8_0 GGUF + ForcedAligner（CrispASR CUDA） |
+| **Windows NVIDIA CUDA（大陆极速）** | `py -3.12 setup_asr.py windows-cuda-whisper --mirror cn` | Faster-Whisper + CUDA 12 运行库（纯 PyPI/HF 镜像，绕开大体积 GitHub 包） |
 | **Windows x64 CPU** | `py -3.12 setup_asr.py windows-cpu` | Qwen3-ASR 0.6B ONNX INT8（CPU 推理） |
+
+> **中国大陆网络加速**：以上任意安装命令后追加 **`--mirror cn`**（或设环境变量 `VS_MIRROR=cn`），会自动切换 **清华 PyPI 源**、**`hf-mirror.com`** 与 **GitHub 镜像加速通道**（也可用 `VS_GITHUB_MIRROR` 指定自定义反代前缀）。Windows NVIDIA 用户若 GitHub Releases 较慢，优先使用 `windows-cuda-whisper --mirror cn`。
 
 安装后验证：
 

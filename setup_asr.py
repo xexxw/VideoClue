@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+import time
+from urllib.error import URLError
 from urllib.request import urlopen
 import venv
 import zipfile
@@ -25,6 +27,9 @@ CRISP_RELEASE_URL = (
     "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.55/"
     "crispasr-windows-x86_64-cuda.zip"
 )
+CN_PIP_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple"
+CN_HF_ENDPOINT = "https://hf-mirror.com"
+CN_GITHUB_MIRRORS = ("https://gh-proxy.com/", "https://ghfast.top/")
 MLX_MODELS = (
     ("qwen3-asr-1.7b-mlx", "Qwen3-ASR-1.7B-8bit", "a8379a2e2f9e313c9292cdf1af4055ab56d50d55", 2463307541),
     ("qwen3-forced-aligner-mlx", "Qwen3-ForcedAligner-0.6B-8bit", "0e1a68e91d815300c7c9754b2a7639378b23db15", 1271924386),
@@ -34,8 +39,77 @@ ONNX_SIZES = {"conv_frontend.onnx": 44148281, "encoder.int8.onnx": 182491662,
 TOKENIZER_FILES = {"vocab.json", "merges.txt", "tokenizer_config.json"}
 
 
-def prepare_runtime(package: str | None, version: str | None) -> Path:
-    directory = ROOT / ".venv-asr-qwen"
+def resolve_mirror(flag: str | None = None) -> str:
+    value = (flag or os.environ.get("VS_MIRROR", "")).strip().lower()
+    return "cn" if value == "cn" else "official"
+
+
+def pip_index_args(mirror: str) -> list[str]:
+    custom = os.environ.get("VS_PIP_INDEX_URL", "").strip()
+    index = custom or (CN_PIP_INDEX if mirror == "cn" else "")
+    return ["-i", index] if index else []
+
+
+def hf_env(mirror: str) -> dict[str, str]:
+    env = {**os.environ, "HF_XET_CHUNK_CACHE_SIZE_BYTES": "0"}
+    if mirror == "cn" and not env.get("HF_ENDPOINT"):
+        env["HF_ENDPOINT"] = CN_HF_ENDPOINT
+    return env
+
+
+def github_candidates(url: str, mirror: str = "official") -> list[str]:
+    candidates: list[str] = []
+    custom = os.environ.get("VS_GITHUB_MIRROR", "").strip()
+    if custom:
+        prefix = custom if custom.endswith("/") else custom + "/"
+        candidates.append(prefix + url)
+    if mirror == "cn":
+        for prefix in CN_GITHUB_MIRRORS:
+            entry = prefix + url
+            if entry not in candidates:
+                candidates.append(entry)
+    candidates.append(url)
+    return candidates
+
+
+def download_file(url: str, dest: Path, mirror: str = "official", timeout: int = 120) -> None:
+    last_error: Exception | None = None
+    for candidate in github_candidates(url, mirror):
+        print(f"Downloading {candidate}", flush=True)
+        start = time.monotonic()
+        downloaded = 0
+        last_log = start
+        try:
+            with urlopen(candidate, timeout=timeout) as source, dest.open("wb") as handle:
+                while True:
+                    chunk = source.read(262144)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    downloaded += len(chunk)
+                    now = time.monotonic()
+                    if now - last_log >= 5.0:
+                        elapsed = max(0.001, now - start)
+                        rate_kb = downloaded / 1024 / elapsed
+                        print(f"  {downloaded / (1024 * 1024):.1f} MiB ({rate_kb:.0f} KiB/s)", flush=True)
+                        last_log = now
+            return
+        except (OSError, URLError, TimeoutError) as exc:
+            last_error = exc
+            dest.unlink(missing_ok=True)
+            print(f"  Mirror/source failed ({exc}); trying next...", flush=True)
+    raise OSError(f"All download sources failed for {url}: {last_error}")
+
+
+def prepare_runtime(
+    package: str | None,
+    version: str | None,
+    *,
+    mirror: str = "official",
+    extra_packages: tuple[str, ...] = (),
+    env_dir: Path | None = None,
+) -> Path:
+    directory = env_dir or (ROOT / ".venv-asr-qwen")
     python = directory / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     if not python.is_file():
         venv.EnvBuilder(with_pip=True).create(directory)
@@ -43,18 +117,27 @@ def prepare_runtime(package: str | None, version: str | None) -> Path:
                        "import sys; sys.exit(sys.version_info[:2] != (3, 12))"]).returncode:
         raise ValueError(f"Move the incompatible runtime aside and rerun setup: {directory}")
     specs = ["yt-dlp==2026.10.26"]
-    install_specs = ["yt-dlp[default]==2026.10.26"]
+    install_specs = ["yt-dlp[default]==2026.10.26", *extra_packages]
     if package and version:
         specs.insert(0, f"{package}=={version}")
         install_specs.insert(0, f"{package}=={version}")
+    elif package:
+        install_specs.insert(0, package)
     installed_versions = (
         "from importlib.metadata import version; import sys; "
         "packages = (argument.split('==') for argument in sys.argv[1:]); "
         "sys.exit(any(version(name) != expected for name, expected in packages))"
     )
-    probe = subprocess.run([str(python), "-c", installed_versions, *specs], capture_output=True)
-    if probe.returncode:
-        subprocess.run([str(python), "-m", "pip", "install", "--no-cache-dir", *install_specs], check=True)
+    need_install = bool(extra_packages) or bool(package and not version)
+    if not need_install:
+        probe = subprocess.run([str(python), "-c", installed_versions, *specs], capture_output=True)
+        need_install = probe.returncode != 0
+    if need_install:
+        subprocess.run(
+            [str(python), "-m", "pip", "install", "--no-cache-dir",
+             *pip_index_args(mirror), *install_specs],
+            check=True,
+        )
     return python
 
 
@@ -62,7 +145,8 @@ def matches_size(path: Path, size: int) -> bool:
     return path.is_file() and path.stat().st_size == size
 
 
-def prepare_mlx(python: Path) -> None:
+def prepare_mlx(python: Path, *, mirror: str = "official") -> None:
+    env = hf_env(mirror)
     for directory, repo, revision, size in MLX_MODELS:
         target = MODELS / directory
         if matches_size(target / "model.safetensors", size) and all(
@@ -74,7 +158,7 @@ def prepare_mlx(python: Path) -> None:
                         "from huggingface_hub import snapshot_download; import sys; "
                         "snapshot_download(sys.argv[1], revision=sys.argv[2], local_dir=sys.argv[3])",
                         "mlx-community/" + repo, revision, str(target)],
-                       env={**os.environ, "HF_XET_CHUNK_CACHE_SIZE_BYTES": "0"}, check=True)
+                       env=env, check=True)
         if not matches_size(target / "model.safetensors", size):
             raise ValueError(f"Unexpected model size in {target}")
 
@@ -85,7 +169,7 @@ def onnx_ready(path: Path) -> bool:
     )
 
 
-def prepare_onnx() -> None:
+def prepare_onnx(*, mirror: str = "official") -> None:
     target = MODELS / "qwen3-asr-0.6b-onnx"
     if onnx_ready(target):
         print(f"Reusing {target}", flush=True)
@@ -93,11 +177,9 @@ def prepare_onnx() -> None:
     if target.exists():
         raise ValueError(f"Existing ONNX model is incomplete. Move it aside and retry: {target}")
     url = f"https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{ONNX_BUNDLE}.tar.bz2"
-    print(f"Downloading {url}", flush=True)
     with TemporaryDirectory(prefix=".onnx-", dir=MODELS) as tmp:
         bundle = Path(tmp) / "model.tar.bz2"
-        with urlopen(url, timeout=60) as source, bundle.open("wb") as dest:
-            shutil.copyfileobj(source, dest)
+        download_file(url, bundle, mirror=mirror, timeout=120)
         payload = Path(tmp) / "payload"
         (payload / "tokenizer").mkdir(parents=True)
         wanted = set(ONNX_SIZES) | {f"tokenizer/{name}" for name in TOKENIZER_FILES}
@@ -112,7 +194,7 @@ def prepare_onnx() -> None:
         payload.rename(target)
 
 
-def prepare_crisp() -> Path:
+def prepare_crisp(*, mirror: str = "official") -> Path:
     """Download and extract CrispASR Windows CUDA binary + DLLs into bin/crispasr/."""
     target = BIN / "crispasr"
     exe = target / "crispasr.exe"
@@ -120,11 +202,9 @@ def prepare_crisp() -> Path:
         print(f"Reusing {exe}", flush=True)
         return exe
     BIN.mkdir(parents=True, exist_ok=True)
-    print(f"Downloading {CRISP_RELEASE_URL}", flush=True)
     with TemporaryDirectory(prefix=".crisp-", dir=BIN) as tmp:
         archive_path = Path(tmp) / "crispasr.zip"
-        with urlopen(CRISP_RELEASE_URL, timeout=120) as source, archive_path.open("wb") as dest:
-            shutil.copyfileobj(source, dest)
+        download_file(CRISP_RELEASE_URL, archive_path, mirror=mirror, timeout=120)
         payload = Path(tmp) / "payload"
         payload.mkdir()
         root_resolved = payload.resolve()
@@ -150,14 +230,37 @@ def prepare_crisp() -> Path:
     return target / "crispasr.exe"
 
 
+def prepare_cuda_whisper(*, mirror: str = "official") -> Path:
+    """Fast PyPI/HF-only CUDA GPU setup (bypasses large GitHub Release archives)."""
+    python = prepare_runtime(
+        "faster-whisper", None, mirror=mirror,
+        extra_packages=("nvidia-cublas-cu12", "nvidia-cuda-runtime-cu12"),
+        env_dir=ROOT / ".venv-asr",
+    )
+    print(
+        "\nRecommended .env entries for faster-whisper CUDA:\n"
+        "  VS_ASR_ENGINE=faster-whisper\n"
+        "  VS_FASTER_DEVICE=cuda\n"
+        "  VS_FASTER_MODEL=medium\n"
+        + (f"  HF_ENDPOINT={CN_HF_ENDPOINT}\n" if mirror == "cn" else ""),
+        flush=True,
+    )
+    return python
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "profile", nargs="?", default="auto",
-        choices=("auto", "apple-silicon", "windows-cpu", "windows-nvidia"),
+        choices=("auto", "apple-silicon", "windows-cpu", "windows-nvidia", "windows-cuda-whisper"),
         help="target ASR hardware profile (default: auto-detect)",
     )
+    parser.add_argument(
+        "--mirror", choices=("official", "cn"), default=None,
+        help="use 'cn' for Mainland China mirrors (Tsinghua PyPI, hf-mirror, GitHub proxy)",
+    )
     args = parser.parse_args()
+    mirror = resolve_mirror(args.mirror)
     profile = recommended_profile() if args.profile == "auto" else args.profile
     host = (platform.system(), platform.machine().lower())
     if profile == "apple-silicon":
@@ -172,19 +275,23 @@ def main() -> int:
             raise ValueError("FFmpeg is required. See docs/asr-profiles.md for installation.")
         MODELS.mkdir(exist_ok=True)
         if profile == "apple-silicon":
-            prepare_mlx(prepare_runtime("mlx-audio", "0.6.7"))
+            prepare_mlx(prepare_runtime("mlx-audio", "0.6.7", mirror=mirror), mirror=mirror)
+        elif profile == "windows-cuda-whisper":
+            if not hardware()["nvidia_gpus"]:
+                raise ValueError("NVIDIA GPU not visible to nvidia-smi; install/update NVIDIA driver first.")
+            prepare_cuda_whisper(mirror=mirror)
         elif profile == "windows-nvidia":
             if not hardware()["nvidia_gpus"]:
                 raise ValueError("NVIDIA GPU not visible to nvidia-smi; install/update NVIDIA driver first.")
-            prepare_runtime(None, None)
-            prepare_crisp()
+            prepare_runtime(None, None, mirror=mirror)
+            prepare_crisp(mirror=mirror)
         else:
-            prepare_runtime("sherpa-onnx", "2.0.3")
-            prepare_onnx()
+            prepare_runtime("sherpa-onnx", "2.0.3", mirror=mirror)
+            prepare_onnx(mirror=mirror)
     except (OSError, ValueError, tarfile.TarError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:
         print(f"ASR setup stopped: {exc}", file=sys.stderr)
         return 1
-    print(f"Runtime prepared ({profile}). Run python -m vs_core doctor --check and transcribe a local file.")
+    print(f"Runtime prepared ({profile}, mirror={mirror}). Run python -m vs_core doctor --check and transcribe a local file.")
     return 0
 
 
