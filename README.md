@@ -6,6 +6,7 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776ab.svg)](pyproject.toml)
 [![Zero Core Dependencies](https://img.shields.io/badge/Core%20Dependencies-0-17a673.svg)](pyproject.toml)
 [![MCP Ready](https://img.shields.io/badge/MCP-Antigravity%20%7C%20Claude%20Code%20%7C%20Codex%20%7C%20DSH%20%7C%20WorkBuddy-6d5efc.svg)](#接入-ai-agentantigravity--claude-code--codex--dsh--workbuddy)
+[![Glama MCP](https://img.shields.io/badge/Glama-MCP%20Server-17a673.svg)](https://glama.ai/mcp/servers/xexxw/VideoClue)
 
 把 **本地音视频、会议录音、B站、YouTube 及任意 `yt-dlp` 支持的视频/播客链接** 变成带精确时间戳的本地字幕知识库。  
 平台字幕可用时秒级入库，缺失时自动走本地 **Qwen3-ASR** 离线转写；支持 **SQLite FTS5 跨视频秒搜**、**Agent 批量非标筛选某 UP 主视频**、**可点击跳回原片的 Markdown 导出**与**按需关键帧抽图**。
