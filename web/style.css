@@ -80,6 +80,13 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .markdown{padding:16px 20px;white-space:pre-wrap;line-height:1.8;font-size:13px;color:#39405a}
 .qa-input{position:sticky;bottom:0;display:flex;gap:8px;padding:10px 16px;background:var(--card);border-top:1px solid var(--line)}
 .qa-input input{flex:1;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);outline:none}
+.job-list{padding:8px 14px;display:flex;flex-direction:column;gap:8px}
+.job-row{display:flex;align-items:center;gap:10px;padding:9px 12px;border:1px solid var(--line);border-radius:9px;font-size:12px}
+.job-row .j-badge{padding:2px 7px;border-radius:6px;font-weight:600;background:var(--primary-soft);color:var(--primary)}
+.job-row .j-badge.bad{background:#fff0ef;color:#d0483b}
+.job-row .j-badge.ok{background:#e9f9f1;color:#17a673}
+.job-row .j-main{flex:1;min-width:0}
+.job-row .j-sub{color:var(--muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hidden{display:none!important}
 ::-webkit-scrollbar{width:8px}::-webkit-scrollbar-thumb{background:#d9dce8;border-radius:4px}
 @media(max-width:900px){.layout{grid-template-columns:1fr;height:auto}.sidebar{max-height:260px}}

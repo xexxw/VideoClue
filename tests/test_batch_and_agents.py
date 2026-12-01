@@ -1,0 +1,300 @@
+"""Tests for UP/channel discovery, filtered batch import, MCP tools, ASR update checks and multi-agent setup."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import date
+from pathlib import Path
+from unittest.mock import patch
+
+from vs_core.adapters.bilibili import BilibiliAdapter
+from vs_core.adapters.youtube import YouTubeAdapter
+from vs_core.asr_profiles import baseline_freshness, check_upstream_updates
+from vs_core.config import load_settings
+from vs_core.errors import SubtitleNotFound
+from vs_core.http import HttpClient
+from vs_core.models import Segment, VideoRef
+from vs_core.pipeline import VideoSeekService
+from tests.test_regression import ROOT, service_env
+
+
+class DiscoveryAndBatchTests(unittest.TestCase):
+    def test_bilibili_space_discover_and_filters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, service_env(tmp)):
+                svc = VideoSeekService()
+                adapter = BilibiliAdapter(svc.settings, svc.client)
+                payload = {
+                    "code": 0,
+                    "data": {
+                        "page": {"count": 3},
+                        "list": {
+                            "vlist": [
+                                {"bvid": "BV1aaaaaaaa1", "title": "宏观估值深析", "author": "测试UP",
+                                 "length": "25:10", "created": 1767225600, "description": "深度讲宏观"},
+                                {"bvid": "BV1aaaaaaaa2", "title": "直播切片3分钟", "author": "测试UP",
+                                 "length": "03:00", "created": 1767225600, "description": "直播回放"},
+                                {"bvid": "BV1aaaaaaaa3", "title": "去年旧视频", "author": "测试UP",
+                                 "length": "20:00", "created": 1704067200, "description": "旧内容"},
+                            ],
+                        },
+                    },
+                }
+                # Pre-ingest the first video to verify already_ingested detection
+                svc.store.save_transcript(
+                    VideoRef("bilibili", "BV1aaaaaaaa1", "https://www.bilibili.com/video/BV1aaaaaaaa1", "宏观估值深析"),
+                    [Segment(0, 5, "低估值")], "platform", "zh",
+                )
+                with patch("vs_core.pipeline.resolve", return_value=adapter), \
+                        patch.object(adapter, "_signed", side_effect=lambda p: p), \
+                        patch.object(adapter.client, "get_json", return_value=payload):
+                    result = svc.discover(
+                        "https://space.bilibili.com/12345/video",
+                        limit=10, since="2025-01-01", min_duration=600,
+                    )
+                self.assertEqual(result["platform"], "bilibili")
+                self.assertEqual(result["collection_id"], "bili-space-12345")
+                self.assertEqual(result["returned"], 1)
+                self.assertEqual(result["videos"][0]["key"], "bilibili:BV1aaaaaaaa1")
+                self.assertTrue(result["videos"][0]["already_ingested"])
+                self.assertEqual(result["videos"][0]["author"], "测试UP")
+
+    def test_youtube_channel_discover(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, service_env(tmp)):
+                settings = load_settings()
+                adapter = YouTubeAdapter(settings, HttpClient(settings))
+                fake_out = "\n".join([
+                    json.dumps({"id": "dQw4w9WgXcQ", "title": "Macro Talk", "duration": 1200,
+                                "channel": "MacroLab", "upload_date": "20261001", "description": "Deep dive"}),
+                    json.dumps({"id": "abc12345678", "title": "Short Clip", "duration": 90,
+                                "channel": "MacroLab", "upload_date": "20261002", "description": "Clip"}),
+                ])
+                with patch("vs_core.adapters.youtube.ytdlp", return_value=fake_out) as mock_ytdlp:
+                    parsed = adapter.discover("https://www.youtube.com/@MacroLab", limit=5)
+                self.assertTrue(mock_ytdlp.call_args[0][1][-1].endswith("/videos"))
+                self.assertEqual(len(parsed.videos), 2)
+                self.assertEqual(parsed.videos[0].author, "MacroLab")
+                self.assertEqual(parsed.videos[0].published_at, "2026-10-01")
+
+    def test_process_batch_subtitle_only_and_collection_and_delete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, service_env(tmp)):
+                svc = VideoSeekService()
+
+                class FakeAdapter:
+                    name = "bilibili"
+
+                    def parse(self, url):
+                        vid = url.rsplit("/", 1)[-1]
+                        from vs_core.adapters.base import ParsedSource
+                        return ParsedSource([VideoRef("bilibili", vid, url, f"标题-{vid}")])
+
+                    def fetch_subtitle(self, video):
+                        if video.video_id == "BV2noSub0000":
+                            raise SubtitleNotFound("no subs", key=video.key)
+                        return [Segment(0, 5, f"{video.title} 字幕内容")], "zh"
+
+                with patch("vs_core.pipeline.resolve", return_value=FakeAdapter()):
+                    batch = svc.process_batch(
+                        ["https://www.bilibili.com/video/BV1okSub0000",
+                         "https://www.bilibili.com/video/BV2noSub0000"],
+                        collection_title="筛选合集",
+                        subtitle_only=True,
+                    )
+                self.assertEqual(len(batch["processed"]), 1)
+                self.assertEqual(len(batch["skipped"]), 1)
+                self.assertEqual(batch["errors"], [])
+                self.assertTrue(batch["collection_id"].startswith("batch-"))
+                self.assertEqual(len(svc.videos(batch["collection_id"])), 1)
+
+                # Delete video and verify cleanup
+                key = batch["processed"][0]["key"]
+                self.assertEqual(svc.delete_video(key), {"key": key, "deleted": True})
+                self.assertEqual(svc.videos(batch["collection_id"]), [])
+
+    def test_job_result_persists_across_service_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, service_env(tmp)):
+                svc1 = VideoSeekService()
+                job_id = svc1.start_job("persist-test", lambda: {"processed": [{"key": "local:x"}], "errors": []})
+                for _ in range(50):
+                    res = svc1.get_job_result(job_id)
+                    if res and res["status"] != "PROCESSING":
+                        break
+                    import time
+                    time.sleep(0.02)
+                self.assertEqual(res["status"], "READY")
+
+                # New service instance (simulating process restart) can still read job result from SQLite
+                svc2 = VideoSeekService()
+                restored = svc2.get_job_result(job_id)
+                self.assertIsNotNone(restored)
+                self.assertEqual(restored["status"], "READY")
+                self.assertTrue(restored.get("persisted"))
+                self.assertEqual(restored["result"]["processed"][0]["key"], "local:x")
+
+    def test_cancel_batch_job_and_bridge_tool_filtering(self):
+        from vs_core.mcp_server import visible_tools
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, service_env(tmp) | {"VS_LLM_MODE": "agent"}):
+                svc = VideoSeekService()
+                tool_names = {t["name"] for t in visible_tools(svc)}
+                self.assertIn("discover_videos", tool_names)
+                self.assertIn("cancel_job", tool_names)
+                self.assertNotIn("summarize_video", tool_names)
+                self.assertNotIn("batch_summarize", tool_names)
+                self.assertNotIn("ask_video", tool_names)
+
+                import threading
+                started = threading.Event()
+                proceed = threading.Event()
+
+                class SlowAdapter:
+                    name = "bilibili"
+
+                    def parse(self, url):
+                        from vs_core.adapters.base import ParsedSource
+                        vid = url.rsplit("/", 1)[-1]
+                        return ParsedSource([VideoRef("bilibili", vid, url, vid)])
+
+                    def fetch_subtitle(self, video):
+                        started.set()
+                        proceed.wait(timeout=3)
+                        return [Segment(0, 2, "字幕")], "zh"
+
+                with patch("vs_core.pipeline.resolve", return_value=SlowAdapter()):
+                    job_id = svc.process_batch_async([
+                        "https://www.bilibili.com/video/BV1cancel0001",
+                        "https://www.bilibili.com/video/BV1cancel0002",
+                    ])
+                    self.assertTrue(started.wait(timeout=3))
+                    cancel_res = svc.cancel_job(job_id)
+                    self.assertTrue(cancel_res["cancelling"])
+                    proceed.set()
+                    import time
+                    for _ in range(100):
+                        st = svc.get_job_result(job_id)
+                        if st and st["status"] != "PROCESSING":
+                            break
+                        time.sleep(0.02)
+                self.assertEqual(st["status"], "CANCELLED")
+                self.assertEqual(len(st["result"]["processed"]), 1)
+                self.assertTrue(st["result"]["cancelled"])
+
+
+class ASRUpdateAndMultiAgentTests(unittest.TestCase):
+    def test_baseline_freshness_and_upstream_update_check(self):
+        fresh = baseline_freshness(date(2026, 11, 25))
+        self.assertFalse(fresh["review_due"])
+        stale = baseline_freshness(date(2027, 1, 10))
+        self.assertTrue(stale["review_due"])
+
+        fake_resp = io.BytesIO(json.dumps({
+            "tag_name": "v0.9.0", "published_at": "2026-12-01T00:00:00Z",
+            "html_url": "https://github.com/example/releases/tag/v0.9.0",
+        }).encode("utf-8"))
+
+        class Ctx:
+            def __enter__(self):
+                return fake_resp
+
+            def __exit__(self, *_):
+                return False
+
+        def fake_open(*_args, **_kwargs):
+            fake_resp.seek(0)
+            return Ctx()
+
+        with patch("vs_core.asr_profiles.urllib.request.urlopen", side_effect=fake_open):
+            report = check_upstream_updates(timeout=2)
+        self.assertGreaterEqual(report["updates_found"], 1)
+        self.assertTrue(report["components"]["mlx_audio"]["has_update"])
+        self.assertEqual(report["components"]["mlx_audio"]["latest"], "v0.9.0")
+
+    def test_multi_agent_setup_print_config(self):
+        for client, expected_mode in (
+            ("workbuddy", "workbuddy"),
+            ("antigravity", "agent"),
+            ("claude-code", "agent"),
+            ("generic", "agent"),
+        ):
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "workbuddy_setup.py"), "--client", client, "--print-config"],
+                capture_output=True, text=True, encoding="utf-8", timeout=10, check=True,
+            )
+            self.assertIn("videoclue", proc.stdout)
+            self.assertIn("workbuddy_launch.py", proc.stdout)
+            self.assertIn(f'"VS_LLM_MODE": "{expected_mode}"', proc.stdout)
+        codex = subprocess.run(
+            [sys.executable, str(ROOT / "workbuddy_setup.py"), "--client", "codex", "--print-config"],
+            capture_output=True, text=True, encoding="utf-8", timeout=10, check=True,
+        )
+        self.assertIn("[mcp_servers.videoclue]", codex.stdout)
+        self.assertIn('VS_LLM_MODE = "agent"', codex.stdout)
+
+    def test_agent_and_bridge_llm_mode_aliases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for mode in ("agent", "bridge", "workbuddy"):
+                with patch.dict(os.environ, service_env(tmp) | {"VS_LLM_MODE": mode}):
+                    settings = load_settings()
+                    self.assertTrue(settings.is_bridge_llm)
+                    self.assertTrue(settings.has_llm)
+
+    def test_generic_ytdlp_adapter_parse_and_discover(self):
+        from vs_core.adapters.generic import GenericAdapter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, service_env(tmp)):
+                settings = load_settings()
+                adapter = GenericAdapter(settings, HttpClient(settings))
+                meta = json.dumps({
+                    "extractor_key": "Douyin", "id": "74123456",
+                    "title": "抖音测试视频", "duration": 42,
+                    "uploader": "测试作者", "upload_date": "20261120",
+                    "webpage_url": "https://www.douyin.com/video/74123456",
+                })
+                with patch("vs_core.adapters.generic.ytdlp", return_value=meta):
+                    parsed = adapter.parse("https://www.douyin.com/video/74123456")
+                self.assertEqual(len(parsed.videos), 1)
+                self.assertEqual(parsed.videos[0].key, "douyin:74123456")
+                self.assertEqual(parsed.videos[0].author, "测试作者")
+                self.assertEqual(parsed.videos[0].published_at, "2026-11-20")
+
+    def test_markdown_export_clickable_timestamps(self):
+        from vs_core.subtitles import to_md
+
+        segs = [Segment(73.0, 80.0, "低估值不等于马上就会涨")]
+        bili_md = to_md("B站测试", segs, video_url="https://www.bilibili.com/video/BV1xx411c7mD?p=2")
+        self.assertIn("[**01:13**](https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=73)", bili_md)
+        yt_md = to_md("YT测试", segs, video_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        self.assertIn("[**01:13**](https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=73s)", yt_md)
+        local_md = to_md("本地测试", segs, video_url="file:///tmp/demo.mp4")
+        self.assertIn("- **01:13** 低估值不等于马上就会涨", local_md)
+
+    def test_capture_frame_local_video(self):
+        import shutil
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg required")
+        with tempfile.TemporaryDirectory() as tmp:
+            mp4 = Path(tmp) / "sample.mp4"
+            subprocess.run([
+                shutil.which("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "color=c=blue:s=160x90:d=1", "-pix_fmt", "yuv420p", str(mp4),
+            ], check=True, timeout=15)
+            with patch.dict(os.environ, service_env(tmp)):
+                svc = VideoSeekService()
+                res = svc.capture_frame(str(mp4), 0.5)
+                self.assertTrue(Path(res["file"]).is_file())
+                self.assertGreater(res["bytes"], 0)
+                self.assertEqual(res["label"], "00:00")
+
+
+if __name__ == "__main__":
+    unittest.main()

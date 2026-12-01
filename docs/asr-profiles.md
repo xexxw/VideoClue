@@ -2,11 +2,11 @@
 
 配置以 2026-11-23 核对的公开权重与运行时为基线。Qwen-Audio 3.1 ASR 已在 QwenCloud 提供服务，本文使用可下载到本机运行的 Qwen3-ASR。 [Qwen 官方权重](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) · [QwenCloud 模型目录](https://docs.qwencloud.com/models/model-list-speech-recognition)
 
-| 配置 | 目标机器 | 转写和时间戳 |
+| 配置 | 目标硬件 | 转写和时间戳 |
 |---|---|---|
-| `apple-silicon` | M4 / 24 GB | Qwen3-ASR 1.7B MLX 8-bit + Qwen ForcedAligner MLX 8-bit，语音切段后逐字对齐 |
-| `windows-cpu` | 8745H / 32 GB / 核显 | Qwen3-ASR 0.6B ONNX INT8，4 CPU 线程，静音和短窗口决定字幕时间 |
-| `windows-nvidia` | 7500F / RTX 4070 SUPER 12 GB / 32 GB | Qwen3-ASR 1.7B Q8_0 GGUF + Qwen 对齐器，CrispASR CUDA，VAD 切段 |
+| `apple-silicon` | Apple Silicon Mac（推荐 16 GB+ 统一内存） | Qwen3-ASR 1.7B MLX 8-bit + Qwen ForcedAligner MLX 8-bit，语音切段后逐字对齐 |
+| `windows-cpu` | Windows x64 CPU（推荐 16 GB+ 内存） | Qwen3-ASR 0.6B ONNX INT8，4 CPU 线程，静音和短窗口决定字幕时间 |
+| `windows-nvidia` | Windows x64 + NVIDIA CUDA GPU（≥8 GB 显存） | Qwen3-ASR 1.7B Q8_0 GGUF + Qwen 对齐器，CrispASR CUDA，VAD 切段 |
 
 默认 `VS_ASR_PROFILE=auto`。Apple Silicon 选 MLX。Windows 检测到有至少 8 GiB 显存的 NVIDIA GPU 时优先选 CUDA，CUDA 运行时未就绪且 ONNX 已就绪时使用 ONNX。安装器只在对应目标平台下载模型。显式指定配置时按指定配置运行。FFmpeg 负责将输入转换为 16 kHz 单声道。yt-dlp 用于平台链接；本地媒体用 FFmpeg 即可。
 
@@ -22,9 +22,9 @@ python3.12 -m vs_core transcribe "/absolute/path/会议录音.m4a" --language zh
 
 两个已测试权重约占 3.5 GiB 磁盘。按源码目录下的默认路径读取本地文件。用户另有模型目录时，可用 `VS_QWEN_MLX_MODEL` 和 `VS_QWEN_MLX_ALIGNER` 指定路径。词级对齐失败时，保留原文并使用该语音窗的粗略时间；句级字幕正常由已对齐词的起止位置分组。
 
-## Windows · 8745H 核显 / CPU
+## Windows · x64 CPU
 
-安装 Python 3.12 x64 与 FFmpeg，把 FFmpeg 加入 PATH、放在源码 `bin/`，或设置 `VS_FFMPEG_BIN`。此处用 CPU，避免依赖 AMD GPU 驱动与 Vulkan 后端的组合。
+安装 Python 3.12 x64 与 FFmpeg，把 FFmpeg 加入 PATH、放在源码 `bin/`，或设置 `VS_FFMPEG_BIN`。此处使用 CPU 推理，避免依赖特定核显驱动或 Vulkan 后端组合。
 
 ```powershell
 py -3.12 setup_asr.py windows-cpu
@@ -35,7 +35,7 @@ py -3.12 -m vs_core transcribe "C:\Media\会议录音.m4a" --language zh
 
 此档每个有声窗有开始和结束时间，对齐精度标为 `speech-window`。可用 `VS_QWEN_ONNX_DIR` 指向已有下载，用 `VS_ASR_THREADS` 调线程，默认 4。 [sherpa-onnx 模型与运行时](https://k2-fsa.github.io/sherpa/onnx/qwen3-asr/pretrained.html)
 
-## Windows · RTX 4070 SUPER / CUDA
+## Windows · NVIDIA CUDA
 
 从 [CrispASR v0.8.55 发行页](https://github.com/CrispStrobe/CrispASR/releases/tag/v0.8.55) 下载 `crispasr-windows-x86_64-cuda.zip`，保留包内 DLL 和原目录结构。更新 NVIDIA 驱动，确认 `nvidia-smi` 能看到这块卡。如果驱动无法支持发行包的 CUDA 运行时，按 [发行方 Windows 安装说明](https://github.com/CrispStrobe/CrispASR/blob/main/docs/install.md) 核对相应的 Windows CUDA 包。
 
@@ -54,7 +54,7 @@ Mac 默认约 4 GiB，主要由两份 MLX 权重和独立 Python 环境构成。
 
 ## WorkBuddy
 
-把要持久使用的环境项写入源码目录的 `.env`。例如 4070 SUPER 的 CrispASR 可配置两行：
+把要持久使用的环境项写入源码目录的 `.env`。例如 Windows CUDA 环境的 CrispASR 可配置两行：
 
 ```dotenv
 VS_ASR_PROFILE=windows-nvidia

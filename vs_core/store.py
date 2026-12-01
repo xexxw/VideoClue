@@ -1,6 +1,7 @@
 """SQLite persistence: transcripts, FTS5 search, job state machine, collection sync."""
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -23,6 +24,9 @@ CREATE TABLE IF NOT EXISTS videos (
     collection_id TEXT,
     collection_title TEXT,
     page INTEGER NOT NULL DEFAULT 1,
+    author TEXT NOT NULL DEFAULT '',
+    published_at TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
     transcript_source TEXT,
     language TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
@@ -47,6 +51,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     stage TEXT NOT NULL,
     status TEXT NOT NULL,
     message TEXT NOT NULL DEFAULT '',
+    progress_json TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS summaries (
@@ -117,21 +122,40 @@ class Store:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.fts_enabled = False
+        self.fts_tokenizer = ""
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
-            try:
-                conn.execute(
-                    "CREATE VIRTUAL TABLE IF NOT EXISTS segments_fts "
-                    "USING fts5(text, video_key UNINDEXED, start UNINDEXED, tokenize='unicode61')"
-                )
-                self.fts_enabled = True
-            except sqlite3.OperationalError:
-                self.fts_enabled = False  # FTS5 unavailable -> LIKE fallback only
+            self._ensure_columns(conn, "videos", {
+                "author": "TEXT NOT NULL DEFAULT ''",
+                "published_at": "TEXT NOT NULL DEFAULT ''",
+                "description": "TEXT NOT NULL DEFAULT ''",
+            })
+            self._ensure_columns(conn, "jobs", {
+                "progress_json": "TEXT NOT NULL DEFAULT ''",
+            })
+            for tokenizer in ("trigram", "unicode61"):
+                try:
+                    conn.execute(
+                        "CREATE VIRTUAL TABLE IF NOT EXISTS segments_fts "
+                        f"USING fts5(text, video_key UNINDEXED, start UNINDEXED, tokenize='{tokenizer}')"
+                    )
+                    self.fts_enabled = True
+                    self.fts_tokenizer = tokenizer
+                    break
+                except sqlite3.OperationalError:
+                    continue
             if self.fts_enabled:
                 indexed = conn.execute("SELECT COUNT(*) FROM segments_fts").fetchone()[0]
                 stored = conn.execute("SELECT COUNT(*) FROM segments").fetchone()[0]
                 if indexed != stored:
                     self._rebuild_fts(conn)  # FTS5 became available after data was written
+
+    @staticmethod
+    def _ensure_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        for name, ddl in columns.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
 
     @staticmethod
     def _rebuild_fts(conn: sqlite3.Connection) -> int:
@@ -176,19 +200,24 @@ class Store:
         conn.execute(
             """INSERT INTO videos
                (key, platform, video_id, url, title, duration, cid, collection_id,
-                collection_title, page, transcript_source, language, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                collection_title, page, author, published_at, description,
+                transcript_source, language, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(key) DO UPDATE SET
                  title=excluded.title, duration=excluded.duration, cid=excluded.cid,
                  collection_id=COALESCE(excluded.collection_id, videos.collection_id),
                  collection_title=COALESCE(excluded.collection_title, videos.collection_title),
+                 author=COALESCE(NULLIF(excluded.author,''), videos.author),
+                 published_at=COALESCE(NULLIF(excluded.published_at,''), videos.published_at),
+                 description=COALESCE(NULLIF(excluded.description,''), videos.description),
                  transcript_source=COALESCE(NULLIF(excluded.transcript_source,''), videos.transcript_source),
                  language=COALESCE(NULLIF(excluded.language,''), videos.language),
                  updated_at=excluded.updated_at""",
             (
                 video.key, video.platform, video.video_id, video.url, video.title,
                 video.duration, video.cid, video.collection_id, video.collection_title,
-                video.page, source, language, _now(),
+                video.page, video.author, video.published_at, video.description[:2000],
+                source, language, _now(),
             ),
         )
 
@@ -267,6 +296,41 @@ class Store:
             row = conn.execute("SELECT 1 FROM segments WHERE video_key=? LIMIT 1", (key,)).fetchone()
         return row is not None
 
+    def existing_keys(self, keys: list[str]) -> set[str]:
+        """Return subset of keys that already have transcripts stored."""
+        unique = [k for k in dict.fromkeys(keys) if k]
+        if not unique:
+            return set()
+        found: set[str] = set()
+        with self._connect() as conn:
+            for i in range(0, len(unique), 200):
+                batch = unique[i : i + 200]
+                placeholders = ",".join("?" for _ in batch)
+                rows = conn.execute(
+                    f"SELECT DISTINCT video_key FROM segments WHERE video_key IN ({placeholders})",
+                    batch,
+                ).fetchall()
+                found.update(row[0] for row in rows)
+        return found
+
+    def delete_video(self, key: str) -> bool:
+        """Delete a video and all of its transcripts, FTS rows, summaries and cache."""
+        with self._connect() as conn:
+            exists = conn.execute("SELECT 1 FROM videos WHERE key=?", (key,)).fetchone()
+            if not exists:
+                return False
+            if self.fts_enabled:
+                conn.execute(
+                    "DELETE FROM segments_fts WHERE rowid IN "
+                    "(SELECT id FROM segments WHERE video_key=?)", (key,),
+                )
+            conn.execute("DELETE FROM summaries WHERE video_key=?", (key,))
+            conn.execute("DELETE FROM collection_items WHERE video_key=?", (key,))
+            conn.execute("DELETE FROM media_cache WHERE video_key=?", (key,))
+            conn.execute("DELETE FROM segments WHERE video_key=?", (key,))
+            conn.execute("DELETE FROM videos WHERE key=?", (key,))
+        return True
+
     def sample_segments(self, limit: int = 25) -> list[dict]:
         """Evenly sample cues across all videos for collection-level questions."""
         limit = max(1, min(int(limit), 200))
@@ -337,21 +401,48 @@ class Store:
         return hits
 
     # ---- jobs ---------------------------------------------------------------
-    def set_job(self, job_id: str, video_key: str, stage: str, status: str, message: str = "") -> None:
+    def set_job(
+        self, job_id: str, video_key: str, stage: str, status: str, message: str = "",
+        progress: dict | None = None,
+    ) -> None:
+        progress_json = json.dumps(progress, ensure_ascii=False) if progress is not None else None
         with self._connect() as conn:
-            conn.execute(
-                """INSERT INTO jobs(id,video_key,stage,status,message,updated_at) VALUES (?,?,?,?,?,?)
-                   ON CONFLICT(id) DO UPDATE SET stage=excluded.stage, status=excluded.status,
-                     message=excluded.message, updated_at=excluded.updated_at""",
-                (job_id, video_key, stage, status, message, _now()),
-            )
+            if progress_json is None:
+                conn.execute(
+                    """INSERT INTO jobs(id,video_key,stage,status,message,updated_at) VALUES (?,?,?,?,?,?)
+                       ON CONFLICT(id) DO UPDATE SET stage=excluded.stage, status=excluded.status,
+                         message=excluded.message, updated_at=excluded.updated_at""",
+                    (job_id, video_key, stage, status, message, _now()),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO jobs(id,video_key,stage,status,message,progress_json,updated_at)
+                       VALUES (?,?,?,?,?,?,?)
+                       ON CONFLICT(id) DO UPDATE SET stage=excluded.stage, status=excluded.status,
+                         message=excluded.message, progress_json=excluded.progress_json,
+                         updated_at=excluded.updated_at""",
+                    (job_id, video_key, stage, status, message, progress_json, _now()),
+                )
 
     def get_job(self, job_id: str) -> dict:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         if row is None:
             raise NotFound("job not found", id=job_id)
-        return dict(row)
+        item = dict(row)
+        raw = item.pop("progress_json", "") or ""
+        if raw:
+            try:
+                item["progress"] = json.loads(raw)
+            except json.JSONDecodeError:
+                item["progress"] = None
+        return item
+
+    def get_job_or_none(self, job_id: str) -> dict | None:
+        try:
+            return self.get_job(job_id)
+        except NotFound:
+            return None
 
     def list_jobs(self, limit: int = 100) -> list[dict]:
         with self._connect() as conn:

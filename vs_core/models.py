@@ -26,6 +26,9 @@ class VideoRef:
     collection_id: str | None = None
     collection_title: str | None = None
     page: int = 1
+    author: str = ""
+    published_at: str = ""
+    description: str = ""
     extra: dict = field(default_factory=dict)
 
     @property

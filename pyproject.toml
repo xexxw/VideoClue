@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "videoclue"
-version = "0.3.4"
-description = "Local video and audio transcripts with timestamped search and a WorkBuddy MCP connector."
+version = "0.4.0"
+description = "Local video and audio transcripts with timestamped FTS5 search, local Qwen3-ASR, Web UI, and multi-agent MCP server."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
-authors = [{ name = "VideoVerbatim contributors" }]
-keywords = ["subtitles", "whisper", "sqlite", "mcp", "workbuddy"]
+authors = [{ name = "VideoClue contributors" }]
+keywords = ["subtitles", "asr", "qwen3-asr", "sqlite", "fts5", "mcp", "transcript"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Programming Language :: Python :: 3",
@@ -22,8 +22,6 @@ dependencies = []
 
 [project.scripts]
 videoclue = "vs_core.cli:main"
-shengji = "vs_core.cli:main"
-videoverbatim = "vs_core.cli:main"
 
 [tool.setuptools]
 packages = ["vs_core", "vs_core.adapters", "web"]

@@ -19,7 +19,7 @@ from .errors import NotFound, VideoSeekError, ValidationError
 from .pipeline import VideoSeekService
 
 MAX_BODY = 1024 * 1024
-logger = logging.getLogger("videoverbatim")
+logger = logging.getLogger("videoclue")
 
 
 def _log(level: str, message: str, request_id: str = "", **fields: Any) -> None:
@@ -207,6 +207,38 @@ class AppHandler(BaseHTTPRequestHandler):
                 return self._json(self.service.import_file(
                     self._str(data, "path", required=True), self._str(data, "title")
                 ))
+            if path == "/api/transcribe/async":
+                media_path = self._str(data, "path", required=True)
+                title = self._str(data, "title")
+                language = self._str(data, "language") or "auto"
+                force = bool(data.get("force", False))
+                job_id = self.service.start_job(
+                    media_path, lambda: self.service.import_media(media_path, title, language, force),
+                )
+                return self._json({"job_id": job_id, "status": "PROCESSING"}, 202)
+            if path == "/api/discover":
+                return self._json(self.service.discover(
+                    self._str(data, "url", required=True),
+                    int(data.get("limit", 30)),
+                    self._str(data, "since") or None,
+                    data.get("min_duration"),
+                    data.get("max_duration"),
+                ))
+            if path == "/api/batch":
+                urls = data.get("urls")
+                if not isinstance(urls, list):
+                    raise ValidationError("urls must be a list")
+                job_id = self.service.process_batch_async(
+                    urls,
+                    collection_title=self._str(data, "collection_title"),
+                    force=bool(data.get("force", False)),
+                    subtitle_only=bool(data.get("subtitle_only", False)),
+                    summarize=bool(data.get("summarize", False)),
+                    level=self._str(data, "level") or "balanced",
+                )
+                return self._json({"job_id": job_id, "status": "PROCESSING"}, 202)
+            if path == "/api/job/cancel":
+                return self._json(self.service.cancel_job(self._str(data, "job_id", required=True)))
             if path == "/api/summary":
                 return self._json(self.service.summarize(
                     self._str(data, "key", required=True),

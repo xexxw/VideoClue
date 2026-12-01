@@ -1,41 +1,54 @@
 """Published ASR presets and read-only hardware discovery."""
 from __future__ import annotations
 
+from datetime import date, datetime
 from functools import lru_cache
+import json
 import os
 import platform
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import urllib.error
+import urllib.request
+
+BASELINE_REVIEWED_ON = "2026-11-23"
+REVIEW_INTERVAL_DAYS = 30
 
 PROFILES = {
     "apple-silicon": {
         "engine": "qwen-mlx",
-        "hardware": "Apple Silicon, tested on M4 with 24 GB",
+        "hardware": "Apple Silicon Mac (16 GB+ unified memory recommended)",
         "model": "mlx-community/Qwen3-ASR-1.7B-8bit",
         "aligner": "mlx-community/Qwen3-ForcedAligner-0.6B-8bit",
         "timestamps": "word-aligned subtitle cues",
         "runtime": "mlx-audio 0.6.7",
+        "runtime_repo": "Neywa-Labs/mlx-audio",
+        "runtime_version": "0.6.7",
         "source": "https://github.com/Neywa-Labs/mlx-audio/tree/main/mlx_audio/stt/models/qwen3_asr",
     },
     "windows-cpu": {
         "engine": "qwen-onnx",
-        "hardware": "Ryzen 7 8745H, 32 GB, or another x64 CPU",
+        "hardware": "Windows x64 CPU (16 GB+ RAM recommended)",
         "model": "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25",
         "threads": 4,
         "timestamps": "speech-window boundaries",
         "runtime": "sherpa-onnx 2.0.3 (CPU)",
+        "runtime_repo": "k2-fsa/sherpa-onnx",
+        "runtime_version": "2.0.3",
         "source": "https://k2-fsa.github.io/sherpa/onnx/qwen3-asr/pretrained.html",
     },
     "windows-nvidia": {
         "engine": "qwen-crisp",
-        "hardware": "Ryzen 5 7500F + NVIDIA RTX 4070 SUPER 12 GB, 32 GB RAM",
+        "hardware": "Windows x64 + NVIDIA CUDA GPU (8 GB+ VRAM recommended)",
         "model": "qwen3-1.7b",
         "quant": "q8_0",
         "aligner": "qwen3-forced-aligner",
         "timestamps": "word-aligned subtitle cues",
         "runtime": "CrispASR v0.8.55 CUDA",
+        "runtime_repo": "CrispStrobe/CrispASR",
+        "runtime_version": "0.8.55",
         "source": "https://github.com/CrispStrobe/CrispASR/releases/tag/v0.8.55",
     },
 }
@@ -47,6 +60,17 @@ RESEARCH_SOURCES = {
     "mlx_audio": "https://github.com/Neywa-Labs/mlx-audio/releases",
     "sherpa_onnx": "https://github.com/k2-fsa/sherpa-onnx/releases",
     "crispasr": "https://github.com/CrispStrobe/CrispASR/releases",
+    "funasr": "https://github.com/modelscope/FunASR/releases",
+    "mlx_community_stt": "https://huggingface.co/mlx-community",
+    "open_asr_leaderboard": "https://huggingface.co/spaces/hf-audio/open_asr_leaderboard",
+}
+
+UPSTREAM_REPOS = {
+    "qwen_asr": {"repo": "QwenLM/Qwen3-ASR", "current": "baseline-2026-11-23"},
+    "mlx_audio": {"repo": "Neywa-Labs/mlx-audio", "current": PROFILES["apple-silicon"]["runtime_version"]},
+    "sherpa_onnx": {"repo": "k2-fsa/sherpa-onnx", "current": PROFILES["windows-cpu"]["runtime_version"]},
+    "crispasr": {"repo": "CrispStrobe/CrispASR", "current": PROFILES["windows-nvidia"]["runtime_version"]},
+    "funasr": {"repo": "modelscope/FunASR", "current": "reference"},
 }
 
 
@@ -128,18 +152,90 @@ def recommended_profile(info: dict | None = None) -> str:
     return "windows-cpu"
 
 
+def baseline_freshness(today: date | None = None) -> dict:
+    now = today or date.today()
+    reviewed = datetime.strptime(BASELINE_REVIEWED_ON, "%Y-%m-%d").date()
+    days = max(0, (now - reviewed).days)
+    return {
+        "baseline_reviewed_on": BASELINE_REVIEWED_ON,
+        "days_since_review": days,
+        "review_due": days >= REVIEW_INTERVAL_DAYS,
+    }
+
+
+def _norm_ver(tag: str) -> str:
+    return (tag or "").strip().lstrip("vV")
+
+
+def check_upstream_updates(timeout: int = 8) -> dict:
+    """Lightweight stdlib-only check against GitHub Releases for tracked ASR runtimes."""
+    results: dict[str, dict] = {}
+    updates_found = 0
+    for key, spec in UPSTREAM_REPOS.items():
+        repo = spec["repo"]
+        current = spec["current"]
+        url = f"https://api.github.com/repos/{repo}/releases/latest"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "VideoClue-UpdateCheck",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            latest = str(data.get("tag_name") or data.get("name") or "").strip()
+            published = str(data.get("published_at") or "")[:10]
+            has_update = bool(
+                latest and current not in {"reference", ""}
+                and not current.startswith("baseline-")
+                and _norm_ver(latest) != _norm_ver(current)
+            )
+            if has_update:
+                updates_found += 1
+            results[key] = {
+                "repo": repo,
+                "current": current,
+                "latest": latest,
+                "published_at": published,
+                "has_update": has_update,
+                "url": data.get("html_url") or f"https://github.com/{repo}/releases",
+                "checked": True,
+            }
+        except (urllib.error.URLError, OSError, ValueError, TimeoutError) as exc:
+            results[key] = {
+                "repo": repo,
+                "current": current,
+                "checked": False,
+                "error": str(exc)[:160],
+                "url": f"https://github.com/{repo}/releases",
+            }
+    return {
+        **baseline_freshness(),
+        "updates_found": updates_found,
+        "components": results,
+        "next_step": (
+            "Use the agent's web search with research_sources and skills/videoclue/references/asr_selection.md "
+            "to evaluate newer model families (e.g., Qwen4-ASR, SenseVoice, Whisper/Parakeet) before switching."
+        ),
+    }
+
+
 def profile_report(configured: str = "auto") -> dict:
     info = hardware()
     detected = recommended_profile(info)
+    freshness = baseline_freshness()
     return {
         "hardware": info,
         "configured_profile": configured,
         "recommended_profile": detected,
         "profiles": PROFILES,
-        "baseline_reviewed_on": "2026-11-23",
+        **freshness,
         "research_sources": RESEARCH_SOURCES,
-        "research_instruction": "Use the client's web search to verify newer downloadable ASR weights, "
-                                "platform/runtime support and timestamps before proposing an upgrade.",
+        "research_instruction": "Use check_asr_updates for tracked runtime releases and the client's web search "
+                                "to verify newer downloadable ASR weights, platform/runtime support and timestamps "
+                                "before proposing an upgrade.",
     }
 
 

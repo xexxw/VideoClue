@@ -132,7 +132,7 @@ class LLMClient:
     def chat(self, messages: list[dict], temperature: float = 0.2, max_tokens: int = 1800) -> str:
         if not self.enabled:
             raise LLMError("LLM not configured; set VS_LLM_BASE_URL / VS_LLM_API_KEY / VS_LLM_MODEL")
-        if self.settings.llm_mode == "workbuddy":
+        if self.settings.is_bridge_llm:
             return self._bridge_chat(messages, max_tokens)
         payload = {
             "model": self.settings.llm_model,

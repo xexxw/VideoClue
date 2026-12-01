@@ -2,17 +2,24 @@
 
 | 工具 | 常用参数 | 用途 |
 |---|---|---|
-| `get_asr_profiles` | 无 | 检测硬件并返回内置 ASR 配置和联网选型来源 |
-| `get_status` | 无 | ASR、ffmpeg、yt-dlp、SQLite 能力与记录数量 |
+| `get_asr_profiles` | 无 | 检测硬件并返回内置 ASR 配置、基线新鲜度与联网选型来源 |
+| `check_asr_updates` | 无 | 轻量联网检查上游 ASR 运行时与模型的最新 GitHub Release |
+| `get_status` | 无 | ASR、ffmpeg、yt-dlp、SQLite 能力、记录数量与基线复核提醒 |
 | `import_local_file` | `path`、可选 `title` | 导入 SRT/VTT/字幕 JSON/TXT |
 | `start_transcribe` | `path`、可选 `title`、`language`、`force` | 后台转写机器可访问的音视频文件 |
 | `start_import_video` | `url`、可选 `force` | 后台导入 B站或 YouTube 视频、分 P 或合集 |
-| `get_job` | `job_id` | 获取当前连接器的后台任务状态、结果或错误 |
+| `discover_videos` | `url`、可选 `limit`/`since`/`min_duration`/`max_duration` | 拉取 B站 UP主空间/YouTube 频道/合集候选元数据，供 Agent 非标筛选 |
+| `start_batch_import` | `urls`、可选 `collection_title`/`subtitle_only`/`force`/`summarize` | 后台批量转写筛选后的视频子集并自动归入虚拟合集 |
+| `get_job` | `job_id` | 获取后台任务进度、状态、结果或错误（支持重启后查持久化记录） |
+| `cancel_job` | `job_id` | 协作式取消运行中的批量后台任务 |
 | `search_subtitles` | `query`、可选 `key`、`limit` | 按字幕内容检索时间点 |
 | `get_subtitles` | `key`、可选 `group_size`、`offset`、`limit` | 分页返回带时间戳的字幕 |
+| `export_subtitles` | `key`、可选 `fmt`(`srt`/`txt`/`md`)、`out_path` | 导出字幕文本或直接写入本地文件（MD 自动附可点击原片跳转时间戳） |
+| `capture_frame` | `path_or_key`、`seconds`、可选 `out_path` | 用 FFmpeg 按时间戳截取本地视频单帧画面（适合 PPT/图表类视频） |
+| `delete_video` | `key` | 删除已入库视频及其字幕、索引和摘要 |
 | `list_videos` / `list_collections` | 可选 `collection_id`（视频） | 查找已入库的视频和合集 |
 | `start_analysis` | `kind`、`key` 或 `collection_id`、`question`、`level`、`force` | 后台总结、合集摘要或问答 |
-| `llm_pending_requests` | 可选 `job_id`、`limit` | 获取待 WorkBuddy 回答的请求 |
+| `llm_pending_requests` | 可选 `job_id`、`limit` | 获取待 Agent 回答的桥接请求 |
 | `llm_reply` | `id`、`content` 或 `error` | 回填确认过的请求 ID |
 
 WorkBuddy 桥接顺序示例：

@@ -693,7 +693,7 @@ class AsyncIngestionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, service_env(tmp)):
                 svc = VideoSeekService()
-                job_id = svc.process_url_async("https://example.com/nope")
+                job_id = svc.process_url_async("ftp://example.com/nope")
                 result = self._wait(svc, job_id)
                 self.assertEqual(result["status"], "FAILED")
                 self.assertEqual(result["error"]["code"], "unsupported_url")
@@ -728,7 +728,7 @@ class AsyncIngestionTests(unittest.TestCase):
                         if call("GET", "/health")[0] == 200: break
                     except Exception:
                         time.sleep(0.2)
-                status, submitted = call("POST", "/api/process/async", {"url": "https://example.com/nope"})
+                status, submitted = call("POST", "/api/process/async", {"url": "ftp://example.com/nope"})
                 self.assertEqual(status, 202)
                 self.assertTrue(submitted["job_id"])
                 for _ in range(100):
@@ -742,7 +742,7 @@ class AsyncIngestionTests(unittest.TestCase):
                 self.assertEqual(polled["job"]["status"], "FAILED")
                 self.assertEqual(call("GET", "/api/job?id=missing")[0], 404)
                 self.assertEqual(call("GET", "/api/job")[0], 400)
-                self.assertEqual(call("POST", "/api/process", {"url": "https://example.com/nope"})[0], 400)
+                self.assertEqual(call("POST", "/api/process", {"url": "ftp://example.com/nope"})[0], 400)
             finally:
                 server.terminate()
                 try: server.wait(timeout=10)
@@ -791,7 +791,7 @@ class ProductionReadinessTests(unittest.TestCase):
 
     def test_structured_log_respects_level(self):
         from vs_core.server import _log
-        with self.assertLogs("videoverbatim", level="WARNING") as captured:
+        with self.assertLogs("videoclue", level="WARNING") as captured:
             _log("warning", "test message", request_id="abc")
         self.assertIn("test message", captured.output[0])
         self.assertIn('"level": "warning"', captured.output[0])

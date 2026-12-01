@@ -139,9 +139,21 @@ function reportProcessResult(result) {
   }
 }
 
+const MEDIA_RE = /\.(aac|aif|aiff|caf|flac|m4a|m4v|mkv|mov|mp3|mp4|ogg|opus|wav|webm|wma|wmv)$/i;
+
+async function pollJob(jobId) {
+  const deadline = Date.now() + 30 * 60 * 1000;
+  for (;;) {
+    const job = await api('/api/job?id=' + encodeURIComponent(jobId));
+    if (job.done) return job;
+    if (Date.now() > deadline) throw new Error('任务等待超时，请用视频列表或刷新重试');
+    await new Promise((r) => setTimeout(r, 700));
+  }
+}
+
 async function processUrl() {
   const raw = $('url').value.trim();
-  if (!raw) return setStatus('请先粘贴链接或本地字幕文件路径', true);
+  if (!raw) return setStatus('请先粘贴链接或本地音视频 / 字幕路径', true);
   $('go').disabled = true;
   try {
     let first = null;
@@ -150,15 +162,14 @@ async function processUrl() {
         url: raw, force: $('force').checked, summarize: $('withSummary').checked, level: $('level').value,
       });
       setStatus(`任务 ${submitted.job_id} 已提交，后台处理中…`);
-      // Results are in-memory; a server restart loses them -> bound the wait.
-      const deadline = Date.now() + 30 * 60 * 1000;
-      let job;
-      for (;;) {
-        job = await api('/api/job?id=' + encodeURIComponent(submitted.job_id));
-        if (job.done) break;
-        if (Date.now() > deadline) throw new Error('任务等待超时，请用视频列表或刷新重试');
-        await new Promise((r) => setTimeout(r, 700));
-      }
+      const job = await pollJob(submitted.job_id);
+      const result = job.error ? { errors: [job.error] } : job.result;
+      first = applyProcessResult(result);
+      reportProcessResult(result);
+    } else if (MEDIA_RE.test(raw)) {
+      const submitted = await post('/api/transcribe/async', { path: raw, force: $('force').checked });
+      setStatus(`转写任务 ${submitted.job_id} 已提交，本地转写中…`);
+      const job = await pollJob(submitted.job_id);
       const result = job.error ? { errors: [job.error] } : job.result;
       first = applyProcessResult(result);
       reportProcessResult(result);
@@ -174,10 +185,11 @@ async function processUrl() {
 }
 
 async function doSearch(q) {
-  if (!q.trim()) return selectVideo(state.key);
+  if (!q.trim()) return state.key ? selectVideo(state.key) : undefined;
   const signal = startSubtitleRequest();
   try {
-    const data = await api(`/api/search?q=${encodeURIComponent(q)}&key=${encodeURIComponent(state.key)}&limit=60`, { signal });
+    const scope = $('searchAll')?.checked ? '' : `&key=${encodeURIComponent(state.key)}`;
+    const data = await api(`/api/search?q=${encodeURIComponent(q)}${scope}&limit=60`, { signal });
     if (signal.aborted) return;
     renderRows(data.hits, q);
   } catch (e) { if (!signal.aborted) setStatus(e.message, true); }
@@ -195,9 +207,14 @@ $('groupSize').addEventListener('input', (e) => {
 $('syncToggle').addEventListener('change', (e) => { state.sync = e.target.checked; });
 $('closePlayer').addEventListener('click', () => { $('playerWrap').classList.add('hidden'); $('player').src = 'about:blank'; });
 $('search').addEventListener('input', (e) => doSearch(e.target.value));
+$('searchAll')?.addEventListener('change', () => {
+  const q = $('search').value.trim();
+  if (q) doSearch(q);
+});
 $('export').addEventListener('click', () => {
   if (!state.key) return;
-  window.location.href = `/api/export?key=${encodeURIComponent(state.key)}&fmt=md`;
+  const fmt = $('exportFmt')?.value || 'md';
+  window.location.href = `/api/export?key=${encodeURIComponent(state.key)}&fmt=${encodeURIComponent(fmt)}`;
 });
 $('doSummary').addEventListener('click', async () => {
   if (!state.key) return;
@@ -233,11 +250,42 @@ $('ask').addEventListener('click', async () => {
   } catch (e) { setStatus(e.message, true); }
 });
 $('question').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('ask').click(); });
+async function refreshJobs() {
+  const box = $('jobList');
+  if (!box) return;
+  try {
+    const data = await api('/api/jobs');
+    const jobs = data.jobs || [];
+    if (!jobs.length) { box.innerHTML = '<div class="empty">暂无后台任务记录</div>'; return; }
+    box.innerHTML = jobs.slice(0, 30).map((j) => {
+      const cls = j.status === 'READY' ? 'ok' : (j.status === 'FAILED' || j.status === 'CANCELLED' ? 'bad' : '');
+      const cancelBtn = j.status === 'PROCESSING'
+        ? `<button class="ghost small cancel-job" data-id="${esc(j.id)}">取消</button>` : '';
+      return `<div class="job-row">
+        <span class="j-badge ${cls}">${esc(j.status)}</span>
+        <div class="j-main"><div>${esc(j.video_key)} · ${esc(j.stage)}</div>
+        <div class="j-sub">${esc(j.message || j.updated_at || '')}</div></div>
+        ${cancelBtn}
+      </div>`;
+    }).join('');
+    box.querySelectorAll('.cancel-job').forEach((btn) => btn.addEventListener('click', async () => {
+      try {
+        await post('/api/job/cancel', { job_id: btn.dataset.id });
+        setStatus(`已发送取消信号：${btn.dataset.id}`);
+        refreshJobs();
+      } catch (e) { setStatus(e.message, true); }
+    }));
+  } catch (e) { setStatus(e.message, true); }
+}
+
+$('refreshJobs')?.addEventListener('click', refreshJobs);
+
 document.querySelectorAll('.tab').forEach((tab) => tab.addEventListener('click', () => {
   document.querySelectorAll('.tab').forEach((t) => t.classList.remove('active'));
   tab.classList.add('active');
-  ['subs', 'summary', 'qa'].forEach((name) => $('tab-' + name).classList.toggle('hidden', name !== tab.dataset.tab));
+  ['subs', 'summary', 'qa', 'jobs'].forEach((name) => $('tab-' + name)?.classList.toggle('hidden', name !== tab.dataset.tab));
   $('toolbar').classList.toggle('hidden', tab.dataset.tab !== 'subs');
+  if (tab.dataset.tab === 'jobs') refreshJobs();
 }));
 
 (async function init() {

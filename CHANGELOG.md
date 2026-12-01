@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0
+
+- 新增 UP 主/频道发现与 Agent 非标筛选批量转写闭环：`discover_videos`、`start_batch_import`（自动归集与 `subtitle_only` 选项）、`cancel_job`、`export_subtitles`、`delete_video`。
+- 存储层新增视频元数据（`author`/`published_at`/`description`）、SQLite 任务进度与终态持久化（重启可回查）以及 FTS5 `trigram` 中文倒排索引。
+- 多 Agent 一键/标准接入：`workbuddy_setup.py --client` 支持 `antigravity`、`codex`、`claude-code`、`workbuddy`、`generic`，并新增中性桥接模式别名 `VS_LLM_MODE=agent` / `bridge`；桥接模式下 `tools/list` 自动隐藏同步分析工具。
+- 新增轻量化模型/运行时自主更新探测：`asr_freshness` 30 天基线提醒 + `check_asr_updates` 上游 Release 核对。
+- Web UI 新增本地音视频转写、全库搜索开关、多格式导出（`MD`/`SRT`/`TXT`）及任务进度/取消面板。
+- 新增通用 `yt-dlp` 兜底适配器（支持抖音、快手、播客等任意 `yt-dlp` 兼容链接）、Markdown 导出原片跳转时间戳链接、以及 `capture_frame` 按需关键帧抽图工具。
+- P3 瘦身：移除废弃的 `funasr`、`whisper-local`（含 `asr_whisper_worker.py`）以及过时的 `videoseek`/`cuetrellis`/`shengji` 旧库/旧连接器迁移垫片，统一 logger、临时目录前缀与 `videoclue` CLI 入口，清理历史 `dist/` 旧包。
+
 ## 0.3.4
 
 - 增加 `doctor --require-video` 视频依赖预检，并明确 Agent 部署验收标准。

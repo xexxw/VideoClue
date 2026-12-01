@@ -4,8 +4,10 @@ from __future__ import annotations
 import json
 import sys
 
+from pathlib import Path
+
 from . import __version__
-from .asr_profiles import profile_report
+from .asr_profiles import baseline_freshness, check_upstream_updates, profile_report
 from .errors import NotFound, VideoSeekError
 from .pipeline import VideoSeekService
 
@@ -125,15 +127,93 @@ TOOLS.extend([
           {"kind": {"type": "string", "enum": ["summary", "batch", "ask"]}, "key": _STRING,
            "collection_id": _STRING, "level": _STRING, "question": _STRING,
            "force": {"type": "boolean"}}, ["kind"]),
-    _tool("get_job", "Poll a background job started by this connector.",
+    _tool("get_job", "Poll a background job started by this connector (includes persisted progress/results).",
           {"job_id": _STRING}, ["job_id"]),
+    _tool("cancel_job", "Request cooperative cancellation of a running background batch job.",
+          {"job_id": _STRING}, ["job_id"]),
+    _tool("discover_videos", "Fetch lightweight candidate video metadata from a Bilibili UP space, YouTube channel, "
+          "playlist or collection without downloading media. Use this first for Agent-assisted semantic filtering.",
+          {"url": _STRING,
+           "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
+           "since": {"type": "string", "description": "optional earliest publish date YYYY-MM-DD"},
+           "min_duration": {"type": "number", "description": "optional minimum duration in seconds"},
+           "max_duration": {"type": "number", "description": "optional maximum duration in seconds"}},
+          ["url"]),
+    _tool("start_batch_import", "Start a background job to transcribe/import a filtered list of video URLs "
+          "and optionally group them into a collection for batch_summarize.",
+          {"urls": {"type": "array", "items": _STRING, "minItems": 1, "maxItems": 100},
+           "collection_title": {"type": "string", "description": "optional virtual collection title"},
+           "subtitle_only": {"type": "boolean", "description": "skip ASR fallback; only ingest platform subtitles"},
+           "force": {"type": "boolean"},
+           "summarize": {"type": "boolean"},
+           "level": {"type": "string", "enum": ["brief", "balanced", "detailed"]}},
+          ["urls"]),
+    _tool("export_subtitles", "Export a stored transcript as srt, txt or md (with clickable timestamps); optionally write to out_path.",
+          {"key": _STRING,
+           "fmt": {"type": "string", "enum": ["srt", "txt", "md"], "default": "srt"},
+           "out_path": {"type": "string", "description": "optional absolute file path to write"}},
+          ["key"]),
+    _tool("capture_frame", "Extract a single keyframe image from a local video file or ingested local video key at `seconds`.",
+          {"path_or_key": _STRING,
+           "seconds": {"type": "number", "minimum": 0},
+           "out_path": {"type": "string", "description": "optional output image path (.jpg/.png)"}},
+          ["path_or_key", "seconds"]),
+    _tool("delete_video", "Delete an ingested video and its transcripts, summaries and search index.",
+          {"key": _STRING}, ["key"]),
+    _tool("check_asr_updates", "Lightweight check against GitHub Releases for tracked ASR runtimes/models "
+          "to detect newer releases compared to shipped presets.",
+          {}, []),
 ])
+
+
+_SYNC_ANALYSIS_TOOLS = frozenset({"summarize_video", "batch_summarize", "ask_video"})
+
+
+def visible_tools(service: VideoSeekService) -> list[dict]:
+    """Hide sync analysis tools in bridge mode so agents always pick start_analysis."""
+    if service.settings.is_bridge_llm:
+        return [tool for tool in TOOLS if tool["name"] not in _SYNC_ANALYSIS_TOOLS]
+    return list(TOOLS)
 
 
 def _call(name: str, args: dict, service: VideoSeekService):
     if name == "start_import_video":
         job = service.process_url_async(args["url"], args.get("force", False), args.get("summarize", False))
         return {"job_id": job}
+    if name == "discover_videos":
+        return service.discover(
+            args["url"],
+            int(args.get("limit", 30)),
+            args.get("since"),
+            args.get("min_duration"),
+            args.get("max_duration"),
+        )
+    if name == "start_batch_import":
+        job = service.process_batch_async(
+            args["urls"],
+            collection_title=str(args.get("collection_title") or ""),
+            force=bool(args.get("force", False)),
+            subtitle_only=bool(args.get("subtitle_only", False)),
+            summarize=bool(args.get("summarize", False)),
+            level=str(args.get("level") or "balanced"),
+        )
+        return {"job_id": job}
+    if name == "export_subtitles":
+        fmt = str(args.get("fmt") or "srt")
+        text, mime = service.export(args["key"], fmt)
+        out_path = str(args.get("out_path") or "").strip()
+        if out_path:
+            target = Path(out_path).expanduser().resolve()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+            return {"key": args["key"], "fmt": fmt, "file": str(target), "bytes": len(text.encode("utf-8"))}
+        return {"key": args["key"], "fmt": fmt, "mime": mime, "content": text}
+    if name == "capture_frame":
+        return service.capture_frame(args["path_or_key"], float(args["seconds"]), args.get("out_path"))
+    if name == "delete_video":
+        return service.delete_video(args["key"])
+    if name == "check_asr_updates":
+        return check_upstream_updates()
     if name == "start_transcribe":
         path = args["path"]
         return {"job_id": service.start_job(path, lambda: service.import_media(
@@ -161,11 +241,13 @@ def _call(name: str, args: dict, service: VideoSeekService):
         if result is None:
             raise NotFound("job unavailable in this connector session", id=args["job_id"])
         return result
-    if service.settings.llm_mode == "workbuddy" and (
+    if name == "cancel_job":
+        return service.cancel_job(args["job_id"])
+    if service.settings.is_bridge_llm and (
         name in {"summarize_video", "batch_summarize", "ask_video"}
         or (name == "import_video" and args.get("summarize"))
     ):
-        raise ValueError("WorkBuddy mode requires start_analysis or start_import_video, then llm_reply and get_job")
+        raise ValueError("Agent bridge mode requires start_analysis or start_import_video, then llm_reply and get_job")
     if name == "import_video":
         return service.process_url(args["url"], args.get("force", False), args.get("summarize", False), "balanced")
     if name == "import_local_file":
@@ -188,7 +270,11 @@ def _call(name: str, args: dict, service: VideoSeekService):
     if name == "get_asr_profiles":
         return profile_report(service.settings.asr_profile)
     if name == "get_status":
-        return {"capabilities": service.capabilities(), "stats": service.stats()}
+        return {
+            "capabilities": service.capabilities(),
+            "stats": service.stats(),
+            "asr_freshness": baseline_freshness(),
+        }
     if name == "llm_pending_requests":
         return {"requests": service.llm.pending_requests(int(args.get("limit", 10)), args.get("job_id"))}
     if name == "llm_reply":
@@ -242,7 +328,7 @@ def main() -> None:
                 "serverInfo": {"name": "videoclue", "title": "VideoClue · 声迹", "version": __version__},
             }
         elif method == "tools/list":
-            result = {"tools": TOOLS}
+            result = {"tools": visible_tools(service)}
         elif method == "resources/list":
             result = {"resources": []}
         elif method == "prompts/list":

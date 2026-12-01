@@ -10,7 +10,7 @@
 <header class="topbar">
   <div class="brand"><span class="mark">▶</span> VideoClue</div>
   <div class="entry">
-    <input id="url" type="text" placeholder="粘贴 B站 / YouTube / 合集链接，或输入本地字幕文件路径" autocomplete="off">
+    <input id="url" type="text" placeholder="粘贴 B站 / YouTube / 合集链接，或输入本地音视频 / 字幕路径" autocomplete="off">
     <button id="go" class="primary">解析</button>
     <label class="opt"><input id="withSummary" type="checkbox"> 同时总结</label>
     <label class="opt"><input id="force" type="checkbox"> 强制重跑</label>
@@ -45,7 +45,13 @@
       <button class="tab active" data-tab="subs">字幕</button>
       <button class="tab" data-tab="summary">总结</button>
       <button class="tab" data-tab="qa">智能问答</button>
+      <button class="tab" data-tab="jobs">任务</button>
       <span class="tabs-spacer"></span>
+      <select id="exportFmt" title="导出格式" style="margin-right:6px">
+        <option value="md" selected>MD</option>
+        <option value="srt">SRT</option>
+        <option value="txt">TXT</option>
+      </select>
       <button id="export" class="ghost small" disabled>下载 ⤓</button>
     </div>
 
@@ -57,6 +63,7 @@
       <label class="switch">字幕同步
         <input id="syncToggle" type="checkbox"><span class="track"></span>
       </label>
+      <label class="opt" title="勾选后搜索字幕库中全部视频"><input id="searchAll" type="checkbox"> 搜全库</label>
       <input id="search" class="search" type="search" placeholder="搜索字幕…" disabled>
     </div>
 
@@ -84,6 +91,13 @@
         <input id="question" type="text" placeholder="继续智能问答：例如「低估值什么时候会涨」" disabled>
         <button id="ask" class="primary" disabled>提问</button>
       </div>
+    </div>
+
+    <div id="tab-jobs" class="tab-body hidden">
+      <div class="summary-actions">
+        <button id="refreshJobs" class="ghost small">刷新任务</button>
+      </div>
+      <div id="jobList" class="job-list"><div class="empty">暂无后台任务记录</div></div>
     </div>
   </section>
 </main>

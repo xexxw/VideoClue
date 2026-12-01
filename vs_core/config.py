@@ -21,22 +21,11 @@ ROOT = _PACKAGE_ROOT if _SOURCE_CHECKOUT else Path.cwd()
 
 
 def _default_data_dir() -> Path:
-    if _SOURCE_CHECKOUT:
-        return ROOT / "data"
-    current = Path.home() / ".videoclue"
-    if _database_path(current).is_file():
-        return current
-    for old_name in (".cuetrellis", ".shengji"):
-        old = Path.home() / old_name
-        if _database_path(old).is_file():
-            return old
-    return current
+    return ROOT / "data" if _SOURCE_CHECKOUT else Path.home() / ".videoclue"
 
 
 def _database_path(data_dir: Path) -> Path:
-    new = data_dir / "videoclue.db"
-    return next((path for path in (new, data_dir / "cuetrellis.db", data_dir / "videoseek.db")
-                 if path.is_file()), new)
+    return data_dir / "videoclue.db"
 
 
 DEFAULT_UA = (
@@ -146,9 +135,13 @@ class Settings:
     asr_timeout: int = 3600
 
     @property
+    def is_bridge_llm(self) -> bool:
+        return self.llm_mode in {"agent", "bridge", "workbuddy"}
+
+    @property
     def has_llm(self) -> bool:
-        if self.llm_mode == "workbuddy":
-            return True  # the WorkBuddy agent is the LLM backend
+        if self.is_bridge_llm:
+            return True  # the connected MCP agent is the LLM backend
         return bool(self.llm_base_url and self.llm_api_key and self.llm_model)
 
     @property
@@ -197,13 +190,13 @@ class Settings:
             raise ConfigError("VS_QWEN_PYTHON does not point to a file", path=self.qwen_python)
         if self.asr_profile not in {*PROFILES, "auto"}:
             raise ConfigError("VS_ASR_PROFILE invalid", value=self.asr_profile)
-        if self.llm_mode not in {"direct", "workbuddy"}:
+        if self.llm_mode not in {"direct", "agent", "bridge", "workbuddy"}:
             raise ConfigError("VS_LLM_MODE invalid", value=self.llm_mode)
-        if self.asr_engine not in {"auto", "off", "funasr", "faster-whisper",
-                                   "whisper-local", "mlx-whisper", "openai",
+        if self.asr_engine not in {"auto", "off", "faster-whisper",
+                                   "mlx-whisper", "openai",
                                    "qwen-mlx", "qwen-onnx", "qwen-crisp"}:
             raise ConfigError("VS_ASR_ENGINE invalid", value=self.asr_engine)
-        if self.llm_mode == "workbuddy":
+        if self.is_bridge_llm:
             try:
                 self.llm_bridge_dir.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
@@ -227,8 +220,8 @@ class Settings:
         warnings: list[str] = []
         if not self.has_llm:
             warnings.append("LLM not configured: summary/chat endpoints will be disabled")
-        elif self.llm_mode == "workbuddy":
-            warnings.append("LLM mode=workbuddy: reply via the MCP tool llm_reply "
+        elif self.is_bridge_llm:
+            warnings.append(f"LLM mode={self.llm_mode}: reply via the MCP tool llm_reply "
                             f"(bridge: {self.llm_bridge_dir})")
         if self.asr_engine == "openai" and not self.has_cloud_asr:
             warnings.append("cloud ASR not configured: set VS_ASR_BASE_URL / VS_ASR_API_KEY")
@@ -361,8 +354,8 @@ def probe_environment(settings: Settings, online: bool = False) -> dict:
     if not settings.has_llm:
         record("llm_endpoint", False, "VS_LLM_API_KEY not set")
         hints.append("set VS_LLM_API_KEY (any OpenAI-compatible endpoint) to enable summaries and Q&A")
-    elif settings.llm_mode == "workbuddy":
-        record("llm_endpoint", True, "WorkBuddy bridge configured; verify via the MCP start/reply/poll flow")
+    elif settings.is_bridge_llm:
+        record("llm_endpoint", True, f"Agent bridge configured ({settings.llm_mode}); verify via the MCP start/reply/poll flow")
     elif not online:
         record("llm_endpoint", True, "configured; not probed (use --online)")
     else:

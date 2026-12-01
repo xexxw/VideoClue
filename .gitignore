@@ -17,3 +17,5 @@ bin/
 coverage.xml
 htmlcov/
 .ruff_cache/
+.agents/
+.workbuddy/

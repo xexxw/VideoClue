@@ -33,6 +33,17 @@ class SourceAdapter(ABC):
     def parse(self, url: str) -> ParsedSource:
         """Resolve a single link, a playlist/collection link, or a multi-part video."""
 
+    def discover(self, url: str, limit: int = 30) -> ParsedSource:
+        """Fetch lightweight candidate video metadata without downloading media."""
+        parsed = self.parse(url)
+        cap = max(1, min(int(limit), 100))
+        return ParsedSource(
+            videos=parsed.videos[:cap],
+            collection_id=parsed.collection_id,
+            collection_title=parsed.collection_title,
+            total=parsed.total or len(parsed.videos),
+        )
+
     @abstractmethod
     def fetch_subtitle(self, video: VideoRef) -> tuple[list[Segment], str]:
         """Return (segments, language). Raise SubtitleNotFound when unavailable."""

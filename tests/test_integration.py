@@ -138,8 +138,9 @@ class IntegrationTests(unittest.TestCase):
         client = HttpClient(settings)
         self.assertIsInstance(resolve("https://www.bilibili.com/video/BV1xx411c7mD", settings, client), BilibiliAdapter)
         self.assertEqual(resolve("https://youtu.be/abc", settings, client).name, "youtube")
+        self.assertEqual(resolve("https://www.douyin.com/video/123456", settings, client).name, "generic")
         with self.assertRaises(UnsupportedURL):
-            resolve("https://example.com/video/1", settings, client)
+            resolve("ftp://example.com/video/1", settings, client)
 
     def test_bilibili_subtitle_requires_login(self):
         settings = load_settings()

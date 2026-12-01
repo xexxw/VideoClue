@@ -78,6 +78,24 @@ def normalize_audio(settings: Settings, source: Path, dest: Path) -> Path:
     return dest
 
 
+def capture_frame(settings: Settings, source: Path, seconds: float, dest: Path) -> Path:
+    """Extract a single keyframe image at `seconds` using the existing ffmpeg binary."""
+    ffmpeg = shutil.which(settings.ffmpeg_bin)
+    if not ffmpeg:
+        raise SourceError("ffmpeg not found", binary=settings.ffmpeg_bin)
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    ts = f"{max(0.0, float(seconds)):.3f}"
+    proc = _run([
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+        "-ss", ts, "-i", str(source),
+        "-frames:v", "1", "-q:v", "2", str(dest),
+    ], timeout=60)
+    if proc.returncode != 0 or not dest.is_file() or dest.stat().st_size == 0:
+        raise SourceError("ffmpeg frame capture failed", detail=(proc.stderr or "")[-350:])
+    return dest
+
+
 def fetch_subtitle_files(
     settings: Settings, url: str, workdir: Path, langs: str,
     cookies_file: Path | None = None,

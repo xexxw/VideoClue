@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 import json
 import re
+import urllib.parse
 from typing import Iterable
 
 from .errors import ValidationError
@@ -213,10 +214,41 @@ def to_txt(segments: list[Segment]) -> str:
     return "\n".join(s.text for s in segments)
 
 
-def to_md(video_title: str, segments: list[Segment], summary: str = "") -> str:
+def timestamp_url(video_url: str, seconds: float) -> str:
+    """Build a direct seek URL for Bilibili / YouTube videos, or '' if unsupported."""
+    url = (video_url or "").strip()
+    if not url.startswith(("http://", "https://")):
+        return ""
+    sec = max(0, int(seconds))
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if "bilibili.com" in host and "/video/" in parsed.path:
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+        qs["t"] = [str(sec)]
+        return urllib.parse.urlunsplit((
+            parsed.scheme, parsed.netloc, parsed.path,
+            urllib.parse.urlencode(qs, doseq=True), "",
+        ))
+    if "youtube.com" in host or host == "youtu.be":
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+        qs["t"] = [f"{sec}s"]
+        return urllib.parse.urlunsplit((
+            parsed.scheme, parsed.netloc, parsed.path,
+            urllib.parse.urlencode(qs, doseq=True), "",
+        ))
+    return ""
+
+
+def to_md(video_title: str, segments: list[Segment], summary: str = "", video_url: str = "") -> str:
     parts = [f"# {video_title or 'Untitled'}", ""]
+    if video_url and video_url.startswith(("http://", "https://")):
+        parts += [f"> 来源：{video_url}", ""]
     if summary:
         parts += ["## 总结", "", summary, ""]
     parts += ["## 字幕", ""]
-    parts += [f"- **{format_time(s.start)}** {s.text}" for s in segments]
+    for s in segments:
+        label = format_time(s.start)
+        jump = timestamp_url(video_url, s.start)
+        ts_md = f"[**{label}**]({jump})" if jump else f"**{label}**"
+        parts.append(f"- {ts_md} {s.text}")
     return "\n".join(parts) + "\n"

@@ -8,6 +8,7 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 from ..config import Settings
@@ -30,6 +31,35 @@ _BVID = re.compile(r"(BV[0-9A-Za-z]{10})", re.I)
 _AVID = re.compile(r"/av(\d+)", re.I)
 _PART = re.compile(r"[?&]p=(\d+)")
 _SEASON = re.compile(r"[?&]season_id=(\d+)")
+_SPACE = re.compile(r"(?:space\.bilibili\.com/|bili:uid:)(\d+)", re.I)
+
+
+def _fmt_epoch(ts: object) -> str:
+    try:
+        value = int(ts or 0)
+    except (TypeError, ValueError):
+        return ""
+    if value <= 0:
+        return ""
+    return datetime.fromtimestamp(value, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _parse_length(raw: object) -> float:
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    text = str(raw or "").strip()
+    if not text:
+        return 0.0
+    parts = text.split(":")
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return 0.0
+    if len(nums) == 2:
+        return float(nums[0] * 60 + nums[1])
+    if len(nums) == 3:
+        return float(nums[0] * 3600 + nums[1] * 60 + nums[2])
+    return 0.0
 
 
 class BilibiliAdapter(SourceAdapter):
@@ -110,19 +140,89 @@ class BilibiliAdapter(SourceAdapter):
         if season.get("sections"):
             return self._collection_from_season(season)
 
+        author = str((data.get("owner") or {}).get("name") or "")
+        published_at = _fmt_epoch(data.get("pubdate"))
+        description = str(data.get("desc") or "")[:500]
+
         def ref(cid, page: int, page_title: str = "", bvid: str | None = None, duration: float = 0) -> VideoRef:
             vid = bvid or (bvid_match.group(1) if bvid_match else f"av{avid_match.group(1)}")
             key = f"{vid}_p{page}" if len(pages) > 1 else vid
             return VideoRef(
                 platform="bilibili", video_id=key, url=f"https://www.bilibili.com/video/{vid}?p={page}",
                 title=page_title or title, duration=float(duration or data.get("duration", 0)),
-                cid=str(cid), page=page, extra={"bvid": vid},
+                cid=str(cid), page=page, author=author, published_at=published_at,
+                description=description, extra={"bvid": vid},
             )
 
         if len(pages) > 1:
             selected = pages[min(part, len(pages)) - 1]
             return ParsedSource([ref(selected.get("cid"), part, selected.get("part", ""), duration=selected.get("duration", 0))])
         return ParsedSource([ref(data.get("cid"), 1)])
+
+    def discover(self, url: str, limit: int = 30) -> ParsedSource:
+        url = self._follow_short(url, self.settings.http_timeout)
+        cap = max(1, min(int(limit), 100))
+        space_match = _SPACE.search(url)
+        if space_match:
+            return self._space_videos(space_match.group(1), cap)
+        return super().discover(url, cap)
+
+    def _space_videos(self, mid: str, limit: int) -> ParsedSource:
+        videos: list[VideoRef] = []
+        author_name = ""
+        total = 0
+        page_size = min(30, limit)
+        max_pages = (limit + page_size - 1) // page_size
+        for pn in range(1, max_pages + 1):
+            params = {"mid": mid, "ps": page_size, "pn": pn, "order": "pubdate"}
+            signed = self._signed(params)
+            payload = self.client.get_json(
+                f"{BASE}/x/space/wbi/arc/search",
+                params=signed, headers=self._headers(),
+            )
+            code = payload.get("code")
+            if code != 0:
+                hint = " (try setting VS_BILI_SESSDATA if rate-limited)" if code in (-352, -403, -799) else ""
+                raise SourceError(
+                    f"bilibili space search failed{hint}",
+                    code=code, message=payload.get("message"), mid=mid,
+                )
+            data = payload.get("data") or {}
+            vlist = ((data.get("list") or {}).get("vlist")) or []
+            total = int((data.get("page") or {}).get("count") or total or len(vlist))
+            if not vlist:
+                break
+            for item in vlist:
+                bvid = item.get("bvid") or ""
+                if not bvid:
+                    continue
+                author = str(item.get("author") or author_name)
+                if author and not author_name:
+                    author_name = author
+                videos.append(VideoRef(
+                    platform="bilibili", video_id=bvid,
+                    url=f"https://www.bilibili.com/video/{bvid}",
+                    title=str(item.get("title") or ""),
+                    duration=_parse_length(item.get("length")),
+                    page=len(videos) + 1,
+                    collection_id=f"bili-space-{mid}",
+                    collection_title=author_name or f"UP {mid}",
+                    author=author,
+                    published_at=_fmt_epoch(item.get("created")),
+                    description=str(item.get("description") or "")[:500],
+                    extra={"bvid": bvid, "mid": mid, "play": item.get("play", 0)},
+                ))
+                if len(videos) >= limit:
+                    break
+            if len(videos) >= limit or len(videos) >= total:
+                break
+            time.sleep(0.3)
+        return ParsedSource(
+            videos=videos,
+            collection_id=f"bili-space-{mid}",
+            collection_title=author_name or f"UP {mid}",
+            total=total or len(videos),
+        )
 
     def _collection_from_season(self, season: dict) -> ParsedSource:
         videos: list[VideoRef] = []

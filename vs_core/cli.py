@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .asr_profiles import profile_report
+from .asr_profiles import check_upstream_updates, profile_report
 from .config import Settings, dotenv_path, load_settings, probe_environment
 from .errors import VideoSeekError
 
@@ -48,7 +48,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("asr-profiles", help="show hardware, ASR presets and sources for update research")
+    ap = sub.add_parser("asr-profiles", help="show hardware, ASR presets and sources for update research")
+    ap.add_argument("--check-updates", action="store_true",
+                    help="also check upstream GitHub releases for tracked ASR runtimes")
     sub.add_parser("serve", help="start the local web API and UI")
     doctor = sub.add_parser("doctor", help="show capabilities and environment warnings")
     doctor.add_argument("--settings", action="store_true", help="also print the effective (redacted) config")
@@ -63,6 +65,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true")
     p.add_argument("--summarize", action="store_true")
     p.add_argument("--level", default="balanced", choices=["brief", "balanced", "detailed"])
+
+    disc = sub.add_parser("discover", help="discover candidate videos from an UP space, channel or playlist")
+    disc.add_argument("url")
+    disc.add_argument("--limit", type=int, default=30)
+    disc.add_argument("--since", default=None, help="earliest publish date YYYY-MM-DD")
+    disc.add_argument("--min-duration", type=float, default=None)
+    disc.add_argument("--max-duration", type=float, default=None)
+
+    bimp = sub.add_parser("batch-import", help="import a list of filtered video URLs")
+    bimp.add_argument("urls", nargs="+")
+    bimp.add_argument("--collection-title", default="")
+    bimp.add_argument("--subtitle-only", action="store_true")
+    bimp.add_argument("--force", action="store_true")
+    bimp.add_argument("--summarize", action="store_true")
+    bimp.add_argument("--level", default="balanced", choices=["brief", "balanced", "detailed"])
+
+    dele = sub.add_parser("delete", help="delete an ingested video from the library")
+    dele.add_argument("key")
 
     imp = sub.add_parser("import-file", help="ingest a local SRT/VTT/JSON/TXT file")
     imp.add_argument("path")
@@ -105,6 +125,11 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--fmt", default="md", choices=["srt", "txt", "md"])
     export.add_argument("--out", default=None)
 
+    frame = sub.add_parser("capture-frame", help="capture a single video keyframe at seconds")
+    frame.add_argument("path_or_key")
+    frame.add_argument("seconds", type=float)
+    frame.add_argument("--out", default=None)
+
     sub.add_parser("collections", help="list collections")
     sub.add_parser("mcp", help="run the stdio MCP server")
     return parser
@@ -118,7 +143,10 @@ def dispatch(args) -> None:
         from .mcp_server import main as mcp_main
         return mcp_main()
     if args.cmd == "asr-profiles":
-        out(profile_report(load_settings().asr_profile))
+        report = profile_report(load_settings().asr_profile)
+        if args.check_updates:
+            report["upstream_updates"] = check_upstream_updates()
+        out(report)
         return
     if args.cmd == "doctor":
         settings = load_settings()
@@ -143,6 +171,15 @@ def dispatch(args) -> None:
     service = VideoSeekService()
     if args.cmd == "process":
         out(service.process_url(args.url, args.force, args.summarize, args.level))
+    elif args.cmd == "discover":
+        out(service.discover(args.url, args.limit, args.since, args.min_duration, args.max_duration))
+    elif args.cmd == "batch-import":
+        out(service.process_batch(
+            args.urls, collection_title=args.collection_title, force=args.force,
+            subtitle_only=args.subtitle_only, summarize=args.summarize, level=args.level,
+        ))
+    elif args.cmd == "delete":
+        out(service.delete_video(args.key))
     elif args.cmd == "import-file":
         out(service.import_file(args.path, args.title))
     elif args.cmd == "transcribe":
@@ -165,6 +202,8 @@ def dispatch(args) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
         out({"file": str(target.resolve()), "bytes": len(text.encode("utf-8"))})
+    elif args.cmd == "capture-frame":
+        out(service.capture_frame(args.path_or_key, args.seconds, args.out))
     elif args.cmd == "collections":
         out(service.collections())
 

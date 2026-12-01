@@ -81,57 +81,6 @@ class WorkBuddyReleaseTests(unittest.TestCase):
             self.assertTrue((skills / "videoclue" / "SKILL.md").is_file())
             self.assertEqual(installed["mcpServers"]["videoclue"]["env"]["VS_LLM_MODE"], "workbuddy")
 
-    def test_migration_only_replaces_the_legacy_connector_for_this_checkout(self):
-        with tempfile.TemporaryDirectory(prefix="cuetrellis ") as tmp:
-            root = Path(tmp)
-            config = root / "mcp.json"
-            skills = root / "skills"
-            legacy_skill = skills / "videoseek" / "SKILL.md"
-            legacy_skill.parent.mkdir(parents=True)
-            old_manifest = "---\nname: videoseek\n---\n# 声迹 · ShengJi\n"
-            legacy_skill.write_text(old_manifest, encoding="utf-8")
-            launcher = str(ROOT / "workbuddy_launch.py")
-            command = [sys.executable, str(ROOT / "workbuddy_setup.py"),
-                       "--config", str(config), "--skills", str(skills), "--update"]
-
-            unrelated = {"command": "python", "args": ["unrelated.py"]}
-            config.write_text(json.dumps({"mcpServers": {"videoseek": unrelated}}), encoding="utf-8")
-            subprocess.run(command, capture_output=True, timeout=10, check=True)
-            self.assertEqual(json.loads(config.read_text())["mcpServers"]["videoseek"], unrelated)
-            self.assertTrue(legacy_skill.is_file())
-
-            legacy = {"command": "python", "args": [launcher], "env": {"VS_PORT": "8888"}}
-            previous = skills / "cuetrellis" / "SKILL.md"
-            previous.parent.mkdir()
-            previous.write_text("---\nname: cuetrellis\n---\n# CueTrellis · 声迹\n", encoding="utf-8")
-            config.write_text(json.dumps({"mcpServers": {
-                "videoseek": legacy, "cuetrellis": legacy, "other": unrelated,
-            }}), encoding="utf-8")
-            subprocess.run(command, capture_output=True, timeout=10, check=True)
-            after = json.loads(config.read_text())["mcpServers"]
-            self.assertNotIn("videoseek", after)
-            self.assertNotIn("cuetrellis", after)
-            self.assertFalse(previous.exists())
-            self.assertEqual(after["other"], unrelated)
-            self.assertEqual(after["videoclue"]["env"]["VS_PORT"], "8888")
-            self.assertFalse(legacy_skill.exists())
-            archived, = (root / "skill-backups").glob("*/videoseek/SKILL.md")
-            self.assertEqual(archived.read_text(encoding="utf-8"), old_manifest)
-
-    def test_upgrade_preserves_access_to_an_existing_transcript_database(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            env = service_env(tmp)
-            directory = Path(env["VS_DATA_DIR"]).resolve()
-            directory.mkdir(parents=True, exist_ok=True)
-            old_db = directory / "videoseek.db"
-            with patch.dict(os.environ, env):
-                old_db.touch()
-                service = VideoSeekService()
-                imported = service.import_file(ROOT / "data" / "sample.srt", "已入库")
-                self.assertEqual(service.settings.db_path, old_db)
-                self.assertEqual(VideoSeekService().subtitles(imported["key"])["video"]["title"], "已入库")
-            self.assertFalse((directory / "videoclue.db").exists())
-
     def test_same_mcp_process_can_finish_workbuddy_analysis(self):
         with tempfile.TemporaryDirectory(prefix="声迹 ") as tmp:
             env = os.environ | service_env(tmp) | {"VS_LLM_MODE": "workbuddy"}
@@ -271,7 +220,7 @@ class LocalMediaReleaseTests(unittest.TestCase):
                 engine.should_fail = False
                 svc.import_media(wav, force=True)
                 self.assertIsNone(svc.store.get_summary(result["key"], "balanced"))
-                self.assertFalse(list(root.glob("shengji-*")))
+                self.assertFalse(list(root.glob("videoclue-*")))
                 self.assertEqual(svc.subtitles(result["key"])["segments"][0]["text"], "转写测试")
 
 

@@ -6,11 +6,13 @@ import json
 import re
 import tempfile
 import threading
+import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Callable
 
-from .adapters.media import normalize_audio
+from .adapters.media import capture_frame as _capture_frame, normalize_audio
 from .adapters.base import SourceAdapter
 from .adapters.router import resolve
 from .asr import ASREngine, select_engine
@@ -51,14 +53,20 @@ class VideoSeekService:
         self._listeners: list[ProgressFn] = []
         self._job_lock = threading.Lock()
         self._job_results: dict[str, dict] = {}
+        self._job_cancels: dict[str, threading.Event] = {}
         self._job_slots = threading.BoundedSemaphore(4)
 
     def on_progress(self, fn: ProgressFn) -> None:
         self._listeners.append(fn)
 
-    def _emit(self, job_id: str, key: str, stage: str, status: str, message: str = "") -> None:
-        self.store.set_job(job_id, key, stage, status, message)
+    def _emit(
+        self, job_id: str, key: str, stage: str, status: str, message: str = "",
+        progress: dict | None = None,
+    ) -> None:
+        self.store.set_job(job_id, key, stage, status, message, progress=progress)
         event = {"job_id": job_id, "key": key, "stage": stage, "status": status, "message": message}
+        if progress is not None:
+            event["progress"] = progress
         for fn in list(self._listeners):
             try:
                 fn(event)
@@ -82,7 +90,12 @@ class VideoSeekService:
             token = BRIDGE_JOB_ID.set(job_id)
             try:
                 result = run()
-                status = "PARTIAL" if result.get("errors") else "READY"
+                if result.get("cancelled"):
+                    status = "CANCELLED"
+                elif result.get("errors"):
+                    status = "PARTIAL"
+                else:
+                    status = "READY"
                 entry = {"status": status, "result": result, "error": None}
             except VideoSeekError as exc:
                 entry = {"status": "FAILED", "result": None, "error": exc.as_dict()}
@@ -96,10 +109,11 @@ class VideoSeekService:
                 message = (entry["error"] or {}).get("message", "")
                 if "processed" in result:
                     message = f"{len(result['processed'])} processed, {len(result.get('errors', []))} failed"
-                self._emit(job_id, label, "DONE", entry["status"], message)
+                self._emit(job_id, label, "DONE", entry["status"], message, progress=entry)
             finally:
                 with self._job_lock:
                     self._job_results[job_id] = entry
+                    self._job_cancels.pop(job_id, None)
                 self._job_slots.release()
 
         try:
@@ -109,20 +123,246 @@ class VideoSeekService:
                 for key in completed[:-63]:
                     del self._job_results[key]
                 self._job_results[job_id] = {"status": "PROCESSING", "result": None, "error": None}
+                self._job_cancels[job_id] = threading.Event()
             self._emit(job_id, label, "REQUEST", "PROCESSING", "queued")
             threading.Thread(target=runner, name=f"vs-job-{job_id}", daemon=True).start()
         except Exception:
             with self._job_lock:
                 self._job_results.pop(job_id, None)
+                self._job_cancels.pop(job_id, None)
             self._job_slots.release()
             raise
         return job_id
 
+    def is_cancelled(self, job_id: str | None) -> bool:
+        if not job_id:
+            return False
+        with self._job_lock:
+            ev = self._job_cancels.get(job_id)
+        return bool(ev and ev.is_set())
+
+    def cancel_job(self, job_id: str) -> dict:
+        """Request cooperative cancellation of an active background job."""
+        job_id = (job_id or "").strip()
+        if not job_id:
+            raise ValidationError("job_id is required")
+        with self._job_lock:
+            ev = self._job_cancels.get(job_id)
+            entry = self._job_results.get(job_id)
+        if ev is not None:
+            ev.set()
+            return {"job_id": job_id, "cancelling": True, "status": "PROCESSING"}
+        if entry is not None:
+            return {"job_id": job_id, "cancelling": False, "status": entry["status"]}
+        persisted = self.store.get_job_or_none(job_id)
+        if persisted:
+            return {"job_id": job_id, "cancelling": False, "status": persisted["status"]}
+        raise NotFound("job not found", id=job_id)
+
     def get_job_result(self, job_id: str) -> dict | None:
-        """Return {'status','result','error'} for an async job, or None if unknown."""
+        """Return {'status','result','error'} for an async job, falling back to SQLite after restart."""
         with self._job_lock:
             entry = self._job_results.get(job_id)
-            return dict(entry) if entry else None
+            if entry is not None:
+                res = dict(entry)
+                if res["status"] == "PROCESSING":
+                    persisted = self.store.get_job_or_none(job_id)
+                    if persisted and isinstance(persisted.get("progress"), dict):
+                        res["progress"] = persisted["progress"]
+                return res
+        persisted = self.store.get_job_or_none(job_id)
+        if not persisted:
+            return None
+        prog = persisted.get("progress")
+        if isinstance(prog, dict) and {"status", "result", "error"} <= prog.keys():
+            return {**prog, "persisted": True}
+        return {
+            "status": persisted["status"],
+            "result": None,
+            "error": {"code": "interrupted", "message": persisted.get("message") or "job interrupted by restart"}
+            if persisted["status"] == "PROCESSING" else None,
+            "persisted": True,
+        }
+
+    # ---- discovery & batch ingestion ----------------------------------------
+    def discover(
+        self,
+        url: str,
+        limit: int = 30,
+        since: str | None = None,
+        min_duration: float | None = None,
+        max_duration: float | None = None,
+    ) -> dict:
+        """Fetch lightweight candidate video metadata (UP space / channel / playlist) for Agent filtering."""
+        adapter = resolve(url, self.settings, self.client)
+        cap = max(1, min(int(limit), 100))
+        parsed = adapter.discover(url, limit=cap)
+        since_norm = (since or "").strip()
+        if since_norm and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", since_norm):
+            raise ValidationError("since must be formatted as YYYY-MM-DD", since=since_norm)
+
+        filtered: list[VideoRef] = []
+        for video in parsed.videos:
+            if since_norm and video.published_at and video.published_at < since_norm:
+                continue
+            if min_duration is not None and video.duration and video.duration < float(min_duration):
+                continue
+            if max_duration is not None and video.duration and video.duration > float(max_duration):
+                continue
+            filtered.append(video)
+
+        ingested = self.store.existing_keys([v.key for v in filtered])
+        items = [
+            {
+                "key": v.key,
+                "url": v.url,
+                "title": v.title,
+                "author": v.author,
+                "duration": v.duration,
+                "duration_label": sub.format_time(v.duration) if v.duration else "",
+                "published_at": v.published_at,
+                "description": v.description[:240],
+                "already_ingested": v.key in ingested,
+            }
+            for v in filtered
+        ]
+        total_dur = sum(v.duration for v in filtered if v.key not in ingested)
+        return {
+            "source_url": url,
+            "platform": adapter.name,
+            "collection_id": parsed.collection_id,
+            "collection_title": parsed.collection_title,
+            "total_discovered": parsed.total or len(parsed.videos),
+            "returned": len(items),
+            "already_ingested_count": sum(1 for item in items if item["already_ingested"]),
+            "estimated_new_duration_seconds": round(total_dur, 1),
+            "videos": items,
+        }
+
+    def process_batch_async(
+        self,
+        urls: list[str],
+        collection_title: str = "",
+        force: bool = False,
+        subtitle_only: bool = False,
+        summarize: bool = False,
+        level: str = "balanced",
+    ) -> str:
+        clean = [str(u).strip() for u in (urls or []) if str(u).strip()]
+        if not clean:
+            raise ValidationError("urls must be a non-empty list")
+        if len(clean) > 100:
+            raise ValidationError("urls exceeds maximum batch size of 100", count=len(clean))
+        label = collection_title or f"batch:{len(clean)} videos"
+        return self.start_job(
+            label,
+            lambda: self.process_batch(
+                clean, collection_title=collection_title, force=force,
+                subtitle_only=subtitle_only, summarize=summarize, level=level,
+                job_id=BRIDGE_JOB_ID.get(),
+            ),
+        )
+
+    def process_batch(
+        self,
+        urls: list[str],
+        collection_title: str = "",
+        force: bool = False,
+        subtitle_only: bool = False,
+        summarize: bool = False,
+        level: str = "balanced",
+        job_id: str | None = None,
+    ) -> dict:
+        """Process a filtered list of video URLs sequentially and optionally group into a collection."""
+        unique_urls = list(dict.fromkeys(str(u).strip() for u in (urls or []) if str(u).strip()))
+        if not unique_urls:
+            raise ValidationError("urls must be a non-empty list")
+        if len(unique_urls) > 100:
+            raise ValidationError("urls exceeds maximum batch size of 100", count=len(unique_urls))
+
+        collection_id: str | None = None
+        if collection_title.strip():
+            title = collection_title.strip()[:120]
+            digest = hashlib.sha256(title.encode("utf-8")).hexdigest()[:10]
+            collection_id = f"batch-{digest}"
+            self.store.register_collection(collection_id, "batch", title, unique_urls[0], len(unique_urls))
+        else:
+            title = ""
+
+        processed: list[dict] = []
+        skipped: list[dict] = []
+        errors: list[dict] = []
+        total = len(unique_urls)
+
+        def report(idx: int, current_label: str) -> None:
+            if not job_id:
+                return
+            self._emit(
+                job_id, title or "batch", "BATCH", "PROCESSING",
+                f"{idx}/{total}: {current_label}"[:200],
+                progress={
+                    "total": total, "completed": idx,
+                    "processed": len(processed), "skipped": len(skipped),
+                    "errors": len(errors), "current": current_label[:120],
+                },
+            )
+
+        cancelled = False
+        for idx, url in enumerate(unique_urls, 1):
+            if self.is_cancelled(job_id):
+                cancelled = True
+                break
+            report(idx - 1, url)
+            try:
+                adapter = resolve(url, self.settings, self.client)
+                parsed = adapter.parse(url)
+                if not parsed.videos:
+                    raise VideoSeekError("no videos resolved from link", url=url[:200])
+                video = parsed.videos[0]
+                if collection_id:
+                    video.collection_id = collection_id
+                    video.collection_title = title
+                    video.page = idx
+            except VideoSeekError as exc:
+                errors.append({"url": url, **exc.as_dict()})
+                continue
+            except Exception as exc:
+                errors.append({"url": url, "code": "unexpected", "message": str(exc)[:300]})
+                continue
+
+            if not force and self.store.has_transcript(video.key):
+                if collection_id:
+                    self.store.upsert_video(video)
+                    self.store.new_items(collection_id, [video.key])
+                skipped.append({"key": video.key, "url": url, "title": video.title, "reason": "already ingested"})
+                continue
+
+            try:
+                item = self._process_one(adapter, video, summarize, level, subtitle_only=subtitle_only)
+                if collection_id:
+                    self.store.new_items(collection_id, [video.key])
+                processed.append(item)
+            except VideoSeekError as exc:
+                if subtitle_only and exc.code in {"subtitle_not_found", "auth_required", "asr_error"}:
+                    skipped.append({"key": video.key, "url": url, "title": video.title,
+                                    "reason": f"subtitle_only: {exc.message}"})
+                else:
+                    errors.append({"key": video.key, "url": url, "title": video.title, **exc.as_dict()})
+            except Exception as exc:
+                errors.append({"key": video.key, "url": url, "title": video.title,
+                               "code": "unexpected", "message": str(exc)[:300]})
+
+        report(len(processed) + len(skipped) + len(errors), "cancelled" if cancelled else "finished")
+        return {
+            "collection_id": collection_id,
+            "collection_title": title,
+            "requested": total,
+            "subtitle_only": subtitle_only,
+            "cancelled": cancelled,
+            "processed": processed,
+            "skipped": skipped,
+            "errors": errors,
+        }
 
     # ---- ingestion ----------------------------------------------------------
     def process_url(
@@ -171,7 +411,8 @@ class VideoSeekService:
         }
 
     def _process_one(
-        self, adapter: SourceAdapter, video: VideoRef, summarize: bool, level: str
+        self, adapter: SourceAdapter, video: VideoRef, summarize: bool, level: str,
+        subtitle_only: bool = False,
     ) -> dict:
         job_id = uuid.uuid4().hex[:12]
         self._emit(job_id, video.key, "RESOLVE", "PROCESSING", video.title)
@@ -185,7 +426,7 @@ class VideoSeekService:
             self._emit(job_id, video.key, "SUBTITLE", "READY", f"{len(segments)} cues")
         except VideoSeekError as exc:
             self._emit(job_id, video.key, "SUBTITLE", "FAILED", exc.message)
-            if self.settings.asr_engine == "off":
+            if subtitle_only or self.settings.asr_engine == "off":
                 raise
             self._emit(job_id, video.key, "AUDIO", "PROCESSING")
             segments, engine_name = self._transcribe_audio(
@@ -217,7 +458,7 @@ class VideoSeekService:
     ) -> tuple[list[Segment], str]:
         engine = engine or select_engine(self.settings, language)
         # Limit inference and scratch audio to one job per service process.
-        with _ASR_LOCK, tempfile.TemporaryDirectory(prefix="shengji-", dir=self.settings.data_dir) as tmp:
+        with _ASR_LOCK, tempfile.TemporaryDirectory(prefix="videoclue-", dir=self.settings.data_dir) as tmp:
             wav = prepare(Path(tmp) / "audio.wav")
             return engine.transcribe(wav, language), engine.name
 
@@ -245,7 +486,6 @@ class VideoSeekService:
             "qwen-crisp": (settings.crisp_model, settings.crisp_quant, settings.crisp_aligner, settings.crisp_gpu),
             "mlx-whisper": (settings.asr_mlx_model,),
             "faster-whisper": (settings.asr_faster_model, settings.asr_faster_device),
-            "whisper-local": (settings.asr_whisper_model, settings.asr_device),
             "openai": (settings.asr_model, settings.asr_base_url, settings.asr_max_mb, settings.asr_split_minutes),
         }
         signature = hashlib.sha256(json.dumps(
@@ -376,21 +616,65 @@ class VideoSeekService:
 
     def export(self, key: str, fmt: str = "srt") -> tuple[str, str]:
         segments = self.store.get_segments(key)
-        title = self.store.get_video(key).get("title", key)
+        video = self.store.get_video(key)
+        title = video.get("title", key)
+        video_url = video.get("url", "")
         summary = self.store.get_summary(key, "balanced") or ""
         if fmt == "srt":
             return sub.to_srt(segments), "application/x-subrip"
         if fmt == "txt":
             return sub.to_txt(segments), "text/plain; charset=utf-8"
         if fmt == "md":
-            return sub.to_md(title, segments, summary), "text/markdown; charset=utf-8"
+            return sub.to_md(title, segments, summary, video_url=video_url), "text/markdown; charset=utf-8"
         raise VideoSeekError("unsupported export format", fmt=fmt)
+
+    def capture_frame(self, path_or_key: str, seconds: float, out_path: str | None = None) -> dict:
+        """Capture a single video frame at `seconds` from a local media path or ingested local video key."""
+        raw = (path_or_key or "").strip()
+        if not raw:
+            raise ValidationError("path_or_key is required")
+        sec = float(seconds)
+        if sec < 0:
+            raise ValidationError("seconds must be >= 0", seconds=sec)
+        source = Path(raw).expanduser()
+        if not source.is_file():
+            video = self.store.get_video(raw)
+            url = str(video.get("url") or "")
+            if not url.startswith("file://"):
+                raise ValidationError("capture_frame only supports local video files", key=raw)
+            parsed = urllib.parse.urlsplit(url)
+            source = Path(urllib.request.url2pathname(parsed.path))
+        source = source.resolve()
+        if not source.is_file():
+            raise NotFound("video file not found", path=str(source))
+        if out_path and out_path.strip():
+            dest = Path(out_path).expanduser().resolve()
+        else:
+            stem = re.sub(r"[^A-Za-z0-9_-]", "_", source.stem)[:48] or "frame"
+            dest = self.settings.data_dir / "frames" / f"{stem}_{int(sec)}s.jpg"
+        saved = _capture_frame(self.settings, source, sec, dest)
+        return {
+            "source": str(source),
+            "seconds": sec,
+            "label": sub.format_time(sec),
+            "file": str(saved.resolve()),
+            "bytes": saved.stat().st_size,
+        }
 
     def collections(self) -> list[dict]:
         return self.store.list_collections()
 
     def videos(self, collection_id: str | None = None) -> list[dict]:
         return self.store.list_videos(collection_id)
+
+    def delete_video(self, key: str) -> dict:
+        key = (key or "").strip()
+        if not key:
+            raise ValidationError("key is required")
+        deleted = self.store.delete_video(key)
+        if not deleted:
+            raise NotFound("video not found", key=key)
+        return {"key": key, "deleted": True}
 
     def jobs(self, limit: int = 100) -> list[dict]:
         return self.store.list_jobs(limit)
