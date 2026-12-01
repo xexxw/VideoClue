@@ -117,6 +117,8 @@ def hardware() -> dict:
     if sys.platform == "win32":
         system_smi = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "nvidia-smi.exe"
         smi = shutil.which("nvidia-smi") or (str(system_smi) if system_smi.is_file() else None)
+    elif sys.platform.startswith("linux"):
+        smi = shutil.which("nvidia-smi")
     if smi:
         try:
             probe = subprocess.run(
@@ -145,8 +147,8 @@ def recommended_profile(info: dict | None = None) -> str:
     info = hardware() if info is None else info
     if info["platform"] == "darwin" and info["architecture"].lower() == "arm64":
         return "apple-silicon"
-    if info["platform"] == "win32" and any(
-        gpu["vram_mib"] >= 8192 for gpu in info["nvidia_gpus"]
+    if (info["platform"] == "win32" or str(info["platform"]).startswith("linux")) and any(
+        gpu["vram_mib"] >= 6000 for gpu in info["nvidia_gpus"]
     ):
         return "windows-nvidia"
     return "windows-cpu"

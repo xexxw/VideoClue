@@ -55,6 +55,26 @@ class ASRSetupTests(unittest.TestCase):
                                   for path in target.rglob("*") if path.is_file()}, set(files))
                 self.assertEqual(list(root.iterdir()), [target])
 
+    def test_crisp_installs_safely_and_reuses_existing_binary(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as tmp, io.BytesIO() as bundle:
+            root = Path(tmp)
+            with zipfile.ZipFile(bundle, "w") as zf:
+                zf.writestr("crispasr-cuda/crispasr.exe", b"exe")
+                zf.writestr("crispasr-cuda/cuda.dll", b"dll")
+                zf.writestr("../../evil.dll", b"nope")
+            bundle.seek(0)
+            with patch.object(setup_asr, "BIN", root), patch.object(
+                setup_asr, "urlopen", return_value=bundle,
+            ) as fetch:
+                exe1 = setup_asr.prepare_crisp()
+                exe2 = setup_asr.prepare_crisp()
+                fetch.assert_called_once()
+                self.assertEqual(exe1, exe2)
+                self.assertTrue(exe1.is_file())
+                self.assertTrue((root / "crispasr" / "cuda.dll").is_file())
+                self.assertFalse((root / "evil.dll").exists())
+
 
 class WorkBuddyReleaseTests(unittest.TestCase):
     def test_installer_preserves_other_connectors_and_rejects_broken_json(self):
@@ -234,7 +254,11 @@ class ASRProfileTests(unittest.TestCase):
         }), "windows-cpu")
         self.assertEqual(recommended_profile({
             "platform": "win32", "architecture": "AMD64",
-            "nvidia_gpus": [{"name": "NVIDIA GeForce RTX 4070 SUPER", "vram_mib": 12282}],
+            "nvidia_gpus": [{"name": "NVIDIA GeForce RTX 4060", "vram_mib": 8188}],
+        }), "windows-nvidia")
+        self.assertEqual(recommended_profile({
+            "platform": "linux", "architecture": "x86_64",
+            "nvidia_gpus": [{"name": "NVIDIA GeForce RTX 3060", "vram_mib": 6144}],
         }), "windows-nvidia")
 
     def test_qwen_alignment_preserves_punctuation_and_original_offset(self):

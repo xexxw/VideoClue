@@ -1,0 +1,46 @@
+{
+  "name": "dsh-plugin-videoclue",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness (DSH) plugin wrapper for VideoClue: local Qwen3-ASR video/audio transcription, SQLite FTS5 timestamped search, UP/channel batch discovery, and keyframe capture.",
+  "type": "module",
+  "main": "./index.js",
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "mcp",
+    "videoclue",
+    "qwen3-asr",
+    "transcription",
+    "bilibili",
+    "youtube"
+  ],
+  "dsh": {
+    "displayName": "VideoClue · 声迹",
+    "category": "multimedia",
+    "mcp": {
+      "serverName": "videoclue",
+      "transport": "stdio"
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xexxw/VideoClue.git",
+    "directory": "packages/dsh-plugin-videoclue"
+  },
+  "homepage": "https://github.com/xexxw/VideoClue",
+  "license": "MIT",
+  "peerDependencies": {
+    "cordis": "*"
+  },
+  "peerDependenciesMeta": {
+    "cordis": {
+      "optional": true
+    }
+  }
+}

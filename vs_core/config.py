@@ -240,7 +240,7 @@ def _binary(variable: str, name: str, *venv_bins: Path) -> str:
         return explicit
     exe = name + (".exe" if os.name == "nt" else "")
     path = shutil.which(name)
-    candidates = [ROOT / "bin" / exe, Path(sys.executable).parent / exe]
+    candidates = [ROOT / "bin" / exe, ROOT / "bin" / "crispasr" / exe, Path(sys.executable).parent / exe]
     if sys.platform == "darwin":
         candidates.extend(Path(folder) / exe for folder in ("/opt/homebrew/bin", "/usr/local/bin"))
     managed = next((str(folder / exe) for folder in venv_bins if (folder / exe).is_file()), None)

@@ -1,0 +1,8 @@
+# Cordis plugin patch descriptor for DeepSeek Harness (DSH)
+plugins:
+  dsh-plugin-videoclue:
+    enabled: true
+    config:
+      pythonBin: python3
+      llmMode: agent
+      videoClueDir: ""

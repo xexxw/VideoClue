@@ -96,9 +96,10 @@ python3 -m vs_core serve
 
 | 硬件平台 | 安装方式 | 默认本地模型 |
 |---|---|---|
+| **自动检测（推荐）** | `python3.12 setup_asr.py auto`（Windows：`py -3.12 setup_asr.py auto`） | 自动匹配 Apple Silicon MLX / NVIDIA CUDA / CPU ONNX |
 | **Apple Silicon Mac** | `python3.12 setup_asr.py apple-silicon` | Qwen3-ASR 1.7B MLX 8-bit + ForcedAligner（词级对齐） |
+| **Windows NVIDIA CUDA（≥6 GB VRAM）** | `py -3.12 setup_asr.py windows-nvidia` | Qwen3-ASR 1.7B Q8_0 GGUF + ForcedAligner（CrispASR CUDA） |
 | **Windows x64 CPU** | `py -3.12 setup_asr.py windows-cpu` | Qwen3-ASR 0.6B ONNX INT8（CPU 推理） |
-| **Windows NVIDIA CUDA（≥8 GB VRAM）** | 按 [CUDA 安装步骤](docs/asr-profiles.md#windows--nvidia-cuda) 配置 CrispASR | Qwen3-ASR 1.7B Q8_0 GGUF + ForcedAligner |
 
 安装后验证：
 
