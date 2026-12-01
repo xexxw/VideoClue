@@ -223,6 +223,7 @@ class ASRUpdateAndMultiAgentTests(unittest.TestCase):
             ("workbuddy", "workbuddy"),
             ("antigravity", "agent"),
             ("claude-code", "agent"),
+            ("dsh", "agent"),
             ("generic", "agent"),
         ):
             proc = subprocess.run(
@@ -232,6 +233,10 @@ class ASRUpdateAndMultiAgentTests(unittest.TestCase):
             self.assertIn("videoclue", proc.stdout)
             self.assertIn("workbuddy_launch.py", proc.stdout)
             self.assertIn(f'"VS_LLM_MODE": "{expected_mode}"', proc.stdout)
+        from vs_core import __version__
+        manifest = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], __version__)
+        self.assertEqual(manifest["name"], "io.github.xexxw/videoclue")
         codex = subprocess.run(
             [sys.executable, str(ROOT / "workbuddy_setup.py"), "--client", "codex", "--print-config"],
             capture_output=True, text=True, encoding="utf-8", timeout=10, check=True,

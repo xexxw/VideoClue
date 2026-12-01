@@ -1,6 +1,6 @@
 ---
 name: videoclue
-description: 用声迹连接器导入 B站/YouTube 视频、UP主/频道批量条件筛选转写、本地音视频或字幕，检索带时间戳的内容，在 WorkBuddy / Antigravity / Codex / Claude Code 等 Agent 中总结、问答、导出，并支持自动检测最新本地 ASR 与运行时更新。
+description: 用声迹连接器导入 B站/YouTube/通用视频、UP主/频道批量条件筛选转写、本地音视频或字幕，检索带时间戳的内容，在 Antigravity / Claude Code / Codex / DSH / WorkBuddy 等 Agent 中总结、问答、导出与抽帧，并支持自动检测最新本地 ASR 与运行时更新。
 ---
 
 # VideoClue · 声迹

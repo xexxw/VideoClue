@@ -38,6 +38,12 @@ CLIENT_PRESETS = {
         "format": "toml",
         "hint": "Paste the printed [mcp_servers.videoclue] block into ~/.codex/config.toml and restart Codex.",
     },
+    "dsh": {
+        "config": None,
+        "skills": Path.home() / ".dsh" / "skills",
+        "format": "json",
+        "hint": "Import the printed mcpServers JSON in DSH (DeepSeek Harness) MCP settings, and mount the skill path.",
+    },
     "generic": {
         "config": None,
         "skills": None,
@@ -133,7 +139,7 @@ def main() -> int:
     llm_mode = "workbuddy" if args.client == "workbuddy" else "agent"
     entry = {"type": "stdio", "command": sys.executable,
              "args": [str(ROOT / "workbuddy_launch.py")], "env": {"VS_LLM_MODE": llm_mode}}
-    if args.print_config or args.client == "generic":
+    if args.print_config or args.client in {"generic", "dsh"}:
         if preset["format"] == "toml":
             print(_codex_toml(entry))
         else:
@@ -144,6 +150,9 @@ def main() -> int:
                     "--", entry["command"], *entry["args"],
                 ])
                 print(f"\n# Or register via Claude Code CLI:\n# {cmd}")
+            elif args.client == "dsh":
+                print(f"\n# DSH (DeepSeek Harness) Skill directory:\n# {ROOT / 'skills' / SERVER}")
+                print(f"# {preset['hint']}")
         return 0
     if preset["format"] == "toml":
         try:

@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776ab.svg)](pyproject.toml)
 [![Zero Core Dependencies](https://img.shields.io/badge/Core%20Dependencies-0-17a673.svg)](pyproject.toml)
-[![MCP Ready](https://img.shields.io/badge/MCP-Antigravity%20%7C%20Claude%20Code%20%7C%20Codex%20%7C%20WorkBuddy-6d5efc.svg)](#接入-ai-agentantigravity--claude-code--codex--workbuddy)
+[![MCP Ready](https://img.shields.io/badge/MCP-Antigravity%20%7C%20Claude%20Code%20%7C%20Codex%20%7C%20DSH%20%7C%20WorkBuddy-6d5efc.svg)](#接入-ai-agentantigravity--claude-code--codex--dsh--workbuddy)
 
 把 **本地音视频、会议录音、B站、YouTube 及任意 `yt-dlp` 支持的视频/播客链接** 变成带精确时间戳的本地字幕知识库。  
 平台字幕可用时秒级入库，缺失时自动走本地 **Qwen3-ASR** 离线转写；支持 **SQLite FTS5 跨视频秒搜**、**Agent 批量非标筛选某 UP 主视频**、**可点击跳回原片的 Markdown 导出**与**按需关键帧抽图**。
@@ -16,7 +16,7 @@
 
 - **零核心依赖，解压即跑**：核心全由 Python 标准库 + SQLite 构成，无 Docker、无 Node/React 构建链，CLI、轻量 Web UI 与 MCP 服务开箱即用。
 - **跨视频知识库 & 全库秒搜**：内置 SQLite FTS5 `trigram` 中文倒排索引，跨几十个视频毫秒定位某句话出现在哪一集、哪一秒，支持合集级观点演进汇总。
-- **Agent 原生协同，零二次付费**：标准 stdio MCP 协议，原生支持 **Antigravity、Claude Code、Codex、WorkBuddy**；桥接模式（`VS_LLM_MODE=agent`）直接复用当前宿主 Agent 的模型额度，无需另配 LLM API Key。
+- **Agent 原生协同，零二次付费**：标准 stdio MCP + `SKILL.md` 双形态扩展，原生支持 **Antigravity、Claude Code、Codex、DSH（DeepSeek Harness）、WorkBuddy**；桥接模式（`VS_LLM_MODE=agent`）直接复用当前宿主 Agent 的模型额度，无需另配 LLM API Key。
 - **UP 主 / 频道非标批量筛选转写**：先用 `discover_videos` 拉取候选列表，由 Agent 按自然语言语义筛选（如“近半年超过 15 分钟、讲宏观估值、排除直播切片”），确认后 `start_batch_import` 自动批量转写并归集总结。
 - **三档本地 Qwen3-ASR + 自主追新**：开箱适配 Apple Silicon（MLX）、Windows CPU（ONNX INT8）与 NVIDIA GPU（CrispASR CUDA），100% 离线保护隐私，并支持 `check_asr_updates` 自动检测上游运行时新版本。
 - **笔记友好**：Markdown 导出自动生成可点击回跳 B站 / YouTube 原片的 `[MM:SS]` 链接；内置 `capture_frame` 可按时间戳精准抽取本地视频 PPT/图表关键帧。
@@ -25,7 +25,7 @@
 
 ## 交给 AI Agent 一键部署与使用（推荐）
 
-打开本项目目录作为你的 Agent 工作区（**Antigravity / Claude Code / Codex / WorkBuddy** 均可），把下面这段话直接发给它：
+打开本项目目录作为你的 Agent 工作区（**Antigravity / Claude Code / Codex / DSH / WorkBuddy** 均可），把下面这段话直接发给它：
 
 > 读取当前目录的 README.md，按「Agent 自动部署步骤」部署 VideoClue。先导入内置样例，查找「低估值」并返回时间戳；再按本机硬件准备本地转写环境。如果我给了音视频路径，用它验收转写、检索和导出，并告诉我所用引擎和接入状态。
 
@@ -51,7 +51,7 @@
 
 ---
 
-## 接入 AI Agent（Antigravity / Claude Code / Codex / WorkBuddy）
+## 接入 AI Agent（Antigravity / Claude Code / Codex / DSH / WorkBuddy）
 
 VideoClue 的 MCP 服务走标准 stdio JSON-RPC 2.0，一条命令即可适配主流 Agent：
 
@@ -60,8 +60,9 @@ VideoClue 的 MCP 服务走标准 stdio JSON-RPC 2.0，一条命令即可适配�
 | **Antigravity** | `python3 workbuddy_setup.py --client antigravity --update` | 写入 `~/.gemini/antigravity/mcp_config.json` 与 Skill（`VS_LLM_MODE=agent`） |
 | **Claude Code** | `python3 workbuddy_setup.py --client claude-code --print-config` | 打印 `mcpServers` JSON 与 `claude mcp add` 命令 |
 | **Codex** | `python3 workbuddy_setup.py --client codex --print-config` | 打印 `~/.codex/config.toml` 的 `[mcp_servers.videoclue]` 片段 |
+| **DSH（DeepSeek Harness）** | `python3 workbuddy_setup.py --client dsh --print-config` | 打印 DSH MCP 面板可导入的 JSON 与 `skills/videoclue` 挂载路径 |
 | **WorkBuddy** | `python3 workbuddy_setup.py --update` | 写入 `~/.workbuddy/mcp.json` 与 Skill（支持 `sh setup.sh` / `一键安装.bat`） |
-| **其他 MCP 客户端** | `python3 workbuddy_setup.py --client generic --print-config` | 打印通用 stdio MCP JSON |
+| **其他 MCP 客户端** | `python3 workbuddy_setup.py --client generic --print-config` | 打印通用 stdio MCP JSON（仓库已附标准 [server.json](server.json) 元数据） |
 
 > 桥接模式（`VS_LLM_MODE=agent`，兼容旧值 `workbuddy` / `bridge`）复用当前宿主 Agent 模型；若想在 CLI 或 Web UI 中独立调用总结/问答，可在 `.env` 中配置 OpenAI 兼容 LLM（参考 [.env.example](.env.example)）。
 

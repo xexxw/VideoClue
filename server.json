@@ -1,0 +1,43 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.xexxw/videoclue",
+  "title": "VideoClue · 声迹",
+  "description": "Local video and audio transcription (Qwen3-ASR), timestamped SQLite FTS5 search, UP/channel batch discovery, clickable Markdown export, and keyframe capture.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/xexxw/VideoClue",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "videoclue",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "VS_LLM_MODE",
+          "description": "Use 'agent' to reuse the connected MCP agent for summaries/Q&A, or 'direct' with an OpenAI-compatible API.",
+          "default": "agent",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "VS_BILI_SESSDATA",
+          "description": "Optional Bilibili SESSDATA cookie for official subtitle lookup and UP space pagination.",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}
