@@ -23,32 +23,20 @@
 
 ---
 
-## 30 秒快速开始
+## 交给 AI Agent 一键部署与使用（推荐）
 
-> 仅处理已有字幕时，只需 **Python 3.10+**，无需安装任何第三方库。
-
-```sh
-# 1. 克隆仓库并进入目录
-git clone https://github.com/xexxw/VideoClue.git
-cd VideoClue
-
-# 2. 导入内置样例字幕并验证时间戳全文检索（命中 00:00 与 01:13）
-python3 -m vs_core import-file data/sample.srt
-python3 -m vs_core search "低估值"
-
-# 3. 启动轻量本地 Web UI（默认 http://127.0.0.1:8765）
-python3 -m vs_core serve
-```
-
-> Windows 用户将 `python3` 替换为 `py -3`。也可通过 `pip install .` 安装全局命令 `videoclue`。
-
----
-
-## 交给 AI Agent 一键部署与使用
-
-打开本项目目录作为你的 Agent 工作区（Antigravity / Claude Code / Codex / WorkBuddy 均可），把下面这段话直接发给它：
+打开本项目目录作为你的 Agent 工作区（**Antigravity / Claude Code / Codex / WorkBuddy** 均可），把下面这段话直接发给它：
 
 > 读取当前目录的 README.md，按「Agent 自动部署步骤」部署 VideoClue。先导入内置样例，查找「低估值」并返回时间戳；再按本机硬件准备本地转写环境。如果我给了音视频路径，用它验收转写、检索和导出，并告诉我所用引擎和接入状态。
+
+### 接入后你可以这样直接对话
+
+```text
+把这段本地会议录音转为中文字幕，找出提到“试点用量”的时间点，并导出 SRT。
+看看这位 B站 UP 主最近半年超过 15 分钟、讲宏观估值且不是直播切片的视频，列出来我确认后批量转写并做合集总结。
+把刚刚入库的视频导出为带原片跳转链接的 Markdown，并把 05:20 的 PPT 画面截一张图。
+检查 VideoClue 当前本地 ASR 运行时和模型有没有明显更新。
+```
 
 <details>
 <summary><b>Agent 自动部署步骤（点击展开，供 Agent 读取执行）</b></summary>
@@ -75,16 +63,28 @@ VideoClue 的 MCP 服务走标准 stdio JSON-RPC 2.0，一条命令即可适配�
 | **WorkBuddy** | `python3 workbuddy_setup.py --update` | 写入 `~/.workbuddy/mcp.json` 与 Skill（支持 `sh setup.sh` / `一键安装.bat`） |
 | **其他 MCP 客户端** | `python3 workbuddy_setup.py --client generic --print-config` | 打印通用 stdio MCP JSON |
 
-### 接入后你可以这样直接对话
+> 桥接模式（`VS_LLM_MODE=agent`，兼容旧值 `workbuddy` / `bridge`）复用当前宿主 Agent 模型；若想在 CLI 或 Web UI 中独立调用总结/问答，可在 `.env` 中配置 OpenAI 兼容 LLM（参考 [.env.example](.env.example)）。
 
-```text
-把这段本地会议录音转为中文字幕，找出提到“试点用量”的时间点，并导出 SRT。
-看看这位 B站 UP 主最近半年超过 15 分钟、讲宏观估值且不是直播切片的视频，列出来我确认后批量转写并做合集总结。
-把刚刚入库的视频导出为带原片跳转链接的 Markdown，并把 05:20 的 PPT 画面截一张图。
-检查 VideoClue 当前本地 ASR 运行时和模型有没有明显更新。
+---
+
+## 手动快速开始（CLI / 本地 Web UI）
+
+> 仅处理已有字幕时，只需 **Python 3.10+**，无需安装任何第三方库。
+
+```sh
+# 1. 克隆仓库并进入目录
+git clone https://github.com/xexxw/VideoClue.git
+cd VideoClue
+
+# 2. 导入内置样例字幕并验证时间戳全文检索（命中 00:00 与 01:13）
+python3 -m vs_core import-file data/sample.srt
+python3 -m vs_core search "低估值"
+
+# 3. 启动轻量本地 Web UI（默认 http://127.0.0.1:8765）
+python3 -m vs_core serve
 ```
 
-> 桥接模式（`VS_LLM_MODE=agent`，兼容旧值 `workbuddy` / `bridge`）复用当前宿主 Agent 模型；若想在 CLI 或 Web UI 中独立调用总结/问答，可在 `.env` 中配置 OpenAI 兼容 LLM（参考 [.env.example](.env.example)）。
+> Windows 用户将 `python3` 替换为 `py -3`。也可通过 `pip install .` 安装全局命令 `videoclue`。
 
 ---
 
