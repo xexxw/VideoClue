@@ -67,14 +67,15 @@ def _sync_skill(skills: Path, update: bool) -> Path:
     dst = skills / SERVER
     if dst.exists() and not update:
         if any(not (dst / path.relative_to(src)).is_file()
-               or path.read_bytes() != (dst / path.relative_to(src)).read_bytes()
+               or path.read_text(encoding="utf-8") != (dst / path.relative_to(src)).read_text(encoding="utf-8")
                for path in src.rglob("*.md")):
             raise ValueError("an older or modified videoclue skill exists; review it and use --update")
     for path in src.rglob("*.md"):
         target = dst / path.relative_to(src)
         target.parent.mkdir(parents=True, exist_ok=True)
-        if not target.exists() or target.read_bytes() != path.read_bytes():
-            atomic_write(target, path.read_text(encoding="utf-8"))
+        content = path.read_text(encoding="utf-8")
+        if not target.exists() or target.read_text(encoding="utf-8") != content:
+            atomic_write(target, content)
     return dst
 
 
