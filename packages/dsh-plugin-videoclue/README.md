@@ -15,6 +15,12 @@ Install the Python core (`pip install git+https://github.com/xexxw/VideoClue.git
 ```bash
 # Auto-detect Apple Silicon MLX / NVIDIA CUDA / Windows CPU
 python3.12 setup_asr.py auto
+
+# Mainland China mirror acceleration (Tsinghua PyPI + hf-mirror + GitHub proxy)
+python3.12 setup_asr.py auto --mirror cn
+
+# Fast Windows NVIDIA CUDA profile for Mainland China (PyPI/HF only)
+py -3.12 setup_asr.py windows-cuda-whisper --mirror cn
 ```
 
 ## License

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import sys
 import tempfile
 import threading
 import urllib.parse
@@ -31,6 +33,39 @@ MEDIA_SUFFIXES = frozenset({
     ".mp3", ".mp4", ".ogg", ".opus", ".wav", ".webm", ".wma", ".wmv",
 })
 _ASR_LOCK = threading.RLock()
+
+
+def _pid_alive(pid: int) -> bool:
+    """Return True if a process with `pid` is currently alive on this host."""
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value == 259  # STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def _read_text(file: Path) -> str:
@@ -177,10 +212,20 @@ class VideoSeekService:
         if isinstance(prog, dict) and {"status", "result", "error"} <= prog.keys():
             return {**prog, "persisted": True}
         if persisted["status"] == "PROCESSING":
+            owner_pid = int(persisted.get("owner_pid") or 0)
+            if owner_pid > 0 and owner_pid != os.getpid() and _pid_alive(owner_pid):
+                res: dict = {
+                    "status": "PROCESSING",
+                    "result": None,
+                    "error": None,
+                    "owner_pid": owner_pid,
+                    "persisted": True,
+                }
+                if isinstance(prog, dict):
+                    res["progress"] = prog
+                return res
             err = {"code": "interrupted", "message": persisted.get("message") or "job interrupted by restart"}
-            terminal = {"status": "FAILED", "result": None, "error": err}
-            self.store.set_job(job_id, persisted["video_key"], "DONE", "FAILED", err["message"], progress=terminal)
-            return {**terminal, "persisted": True}
+            return {"status": "FAILED", "result": None, "error": err, "persisted": True}
         return {
             "status": persisted["status"],
             "result": None,

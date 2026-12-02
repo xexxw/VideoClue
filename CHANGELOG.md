@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2
+
+- 修复多进程共享 SQLite 时，其他进程查询 `get_job` 会将原进程仍在执行的 `PROCESSING` 任务误改写为 `FAILED` 的并发缺陷：任务表新增 `owner_pid`，跨进程查询先探测所属进程存活状态且保持只读不误写。
+- 补齐 `skills/videoclue/SKILL.md` 中的后台任务终态列表，加入 `CANCELLED`，避免 Agent 在任务取消后持续轮询。
+- 同步更新 DSH npm 壳包 `dsh-plugin-videoclue` 至 `0.1.2`，补充大陆加速（`--mirror cn`）与 `windows-cuda-whisper` 说明。
+
 ## 0.1.1
 
 - 修复 CLI `batch-import` / `process` 全失败仍返回退出码 `0` 的问题：零产出且存在错误时统一返回退出码 `1`。

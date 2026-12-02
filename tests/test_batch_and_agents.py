@@ -324,12 +324,31 @@ class ASRUpdateAndMultiAgentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, service_env(tmp)):
                 svc1 = VideoSeekService()
-                svc1.store.set_job("zombie-1", "batch", "BATCH", "PROCESSING", "step 1/3")
+                svc1.store.set_job("zombie-1", "batch", "BATCH", "PROCESSING", "step 1/3", owner_pid=999999)
                 svc2 = VideoSeekService()
                 res = svc2.get_job_result("zombie-1")
                 self.assertEqual(res["status"], "FAILED")
                 self.assertEqual(res["error"]["code"], "interrupted")
-                self.assertEqual(svc2.store.get_job("zombie-1")["status"], "FAILED")
+                # Read-only status query must not mutate persisted row
+                self.assertEqual(svc2.store.get_job("zombie-1")["status"], "PROCESSING")
+
+    def test_other_live_process_query_keeps_processing_status_without_overwriting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ | service_env(tmp)
+            with patch.dict(os.environ, service_env(tmp)):
+                svc = VideoSeekService()
+                svc.store.set_job("live-1", "batch", "BATCH", "PROCESSING", "running", owner_pid=os.getpid())
+                probe = subprocess.run(
+                    [sys.executable, "-c",
+                     "import json; from vs_core.pipeline import VideoSeekService; "
+                     "print(json.dumps(VideoSeekService().get_job_result('live-1')))"],
+                    cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", timeout=10, check=True,
+                )
+                other_view = json.loads(probe.stdout.strip().splitlines()[-1])
+                self.assertEqual(other_view["status"], "PROCESSING")
+                self.assertIsNone(other_view["error"])
+                self.assertEqual(other_view["owner_pid"], os.getpid())
+                self.assertEqual(svc.store.get_job("live-1")["status"], "PROCESSING")
 
     def test_store_reports_real_unicode61_tokenizer_on_legacy_db(self):
         import sqlite3

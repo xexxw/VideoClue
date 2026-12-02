@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -52,6 +53,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     status TEXT NOT NULL,
     message TEXT NOT NULL DEFAULT '',
     progress_json TEXT NOT NULL DEFAULT '',
+    owner_pid INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS summaries (
@@ -132,6 +134,7 @@ class Store:
             })
             self._ensure_columns(conn, "jobs", {
                 "progress_json": "TEXT NOT NULL DEFAULT ''",
+                "owner_pid": "INTEGER NOT NULL DEFAULT 0",
             })
             for tokenizer in ("trigram", "unicode61"):
                 try:
@@ -413,25 +416,28 @@ class Store:
     # ---- jobs ---------------------------------------------------------------
     def set_job(
         self, job_id: str, video_key: str, stage: str, status: str, message: str = "",
-        progress: dict | None = None,
+        progress: dict | None = None, owner_pid: int | None = None,
     ) -> None:
         progress_json = json.dumps(progress, ensure_ascii=False) if progress is not None else None
+        pid = os.getpid() if owner_pid is None else int(owner_pid)
         with self._connect() as conn:
             if progress_json is None:
                 conn.execute(
-                    """INSERT INTO jobs(id,video_key,stage,status,message,updated_at) VALUES (?,?,?,?,?,?)
+                    """INSERT INTO jobs(id,video_key,stage,status,message,owner_pid,updated_at)
+                       VALUES (?,?,?,?,?,?,?)
                        ON CONFLICT(id) DO UPDATE SET stage=excluded.stage, status=excluded.status,
-                         message=excluded.message, updated_at=excluded.updated_at""",
-                    (job_id, video_key, stage, status, message, _now()),
+                         message=excluded.message, owner_pid=excluded.owner_pid,
+                         updated_at=excluded.updated_at""",
+                    (job_id, video_key, stage, status, message, pid, _now()),
                 )
             else:
                 conn.execute(
-                    """INSERT INTO jobs(id,video_key,stage,status,message,progress_json,updated_at)
-                       VALUES (?,?,?,?,?,?,?)
+                    """INSERT INTO jobs(id,video_key,stage,status,message,progress_json,owner_pid,updated_at)
+                       VALUES (?,?,?,?,?,?,?,?)
                        ON CONFLICT(id) DO UPDATE SET stage=excluded.stage, status=excluded.status,
                          message=excluded.message, progress_json=excluded.progress_json,
-                         updated_at=excluded.updated_at""",
-                    (job_id, video_key, stage, status, message, progress_json, _now()),
+                         owner_pid=excluded.owner_pid, updated_at=excluded.updated_at""",
+                    (job_id, video_key, stage, status, message, progress_json, pid, _now()),
                 )
 
     def get_job(self, job_id: str) -> dict:

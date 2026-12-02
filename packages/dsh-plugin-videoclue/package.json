@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-videoclue",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "DeepSeek Harness (DSH) plugin wrapper for VideoClue: local Qwen3-ASR video/audio transcription, SQLite FTS5 timestamped search, UP/channel batch discovery, and keyframe capture.",
   "type": "module",
   "main": "./index.js",
