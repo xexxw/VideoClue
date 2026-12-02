@@ -379,9 +379,10 @@ def select_engine(settings: Settings, language: str = "auto") -> ASREngine:
     if preferred.available():
         return preferred
     if settings.asr_profile == "auto" and profile == "windows-nvidia":
-        fallback = OnnxQwenASR(settings)
-        if fallback.available():
-            return fallback
+        for fallback_cls in (FasterWhisperASR, OnnxQwenASR):
+            fallback = fallback_cls(settings)
+            if fallback.available():
+                return fallback
     cloud = OpenAICompatibleASR(settings)
     if settings.asr_allow_cloud_auto and cloud.available():
         return cloud

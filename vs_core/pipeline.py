@@ -176,11 +176,15 @@ class VideoSeekService:
         prog = persisted.get("progress")
         if isinstance(prog, dict) and {"status", "result", "error"} <= prog.keys():
             return {**prog, "persisted": True}
+        if persisted["status"] == "PROCESSING":
+            err = {"code": "interrupted", "message": persisted.get("message") or "job interrupted by restart"}
+            terminal = {"status": "FAILED", "result": None, "error": err}
+            self.store.set_job(job_id, persisted["video_key"], "DONE", "FAILED", err["message"], progress=terminal)
+            return {**terminal, "persisted": True}
         return {
             "status": persisted["status"],
             "result": None,
-            "error": {"code": "interrupted", "message": persisted.get("message") or "job interrupted by restart"}
-            if persisted["status"] == "PROCESSING" else None,
+            "error": None,
             "persisted": True,
         }
 
@@ -650,8 +654,10 @@ class VideoSeekService:
         if out_path and out_path.strip():
             dest = Path(out_path).expanduser().resolve()
         else:
-            stem = re.sub(r"[^A-Za-z0-9_-]", "_", source.stem)[:48] or "frame"
-            dest = self.settings.data_dir / "frames" / f"{stem}_{int(sec)}s.jpg"
+            stem = re.sub(r"[^A-Za-z0-9_-]", "_", source.stem).strip("_")[:32] or "frame"
+            src_hash = hashlib.sha256(str(source).encode("utf-8")).hexdigest()[:8]
+            ms = int(round(sec * 1000))
+            dest = self.settings.data_dir / "frames" / f"{stem}_{src_hash}_{ms}ms.jpg"
         saved = _capture_frame(self.settings, source, sec, dest)
         return {
             "source": str(source),

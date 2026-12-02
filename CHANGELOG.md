@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.1
+
+- 修复 CLI `batch-import` / `process` 全失败仍返回退出码 `0` 的问题：零产出且存在错误时统一返回退出码 `1`。
+- 修复任务因进程重启中断后 `get_job` 仍返回 `status=PROCESSING` 的问题：自动转为终态 `FAILED`（`error.code=interrupted`）并回写 SQLite，避免 Agent 死循环轮询。
+- 修复 `capture_frame` 中文文件名与同秒内多次抽帧文件名碰撞覆盖问题：默认文件名改为 `{stem}_{hash8}_{ms}ms.jpg`。
+- 修复旧 SQLite 库（`unicode61`）误报 `trigram` 的问题：从 `sqlite_master` 读取真实建表定义并在 `stats()` 中如实暴露 `fts_tokenizer`。
+- `setup_asr.py` 增强：新增 `--mirror cn` 大陆加速通道（清华 PyPI / `hf-mirror.com` / GitHub 代理与自动回退）、`auto` / `windows-nvidia` / `windows-cuda-whisper` 档位；CrispASR CUDA 包解压前强制校验上游官方 SHA-256 摘要；`windows-cuda-whisper` 自动补齐 `.env` 且 `select_engine` 支持自动回退已安装的 `faster-whisper` CUDA。
+- 移除尚未发布到 PyPI 前的 `server.json` 占位声明，避免误导 `uvx` 自动部署。
+- 新增 DSH（DeepSeek Harness）配置预设与轻量 npm 壳包 `dsh-plugin-videoclue`。
+
 ## 0.1.0
 
 首个公开发布版本：

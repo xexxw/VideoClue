@@ -56,6 +56,7 @@ class ASRSetupTests(unittest.TestCase):
                 self.assertEqual(list(root.iterdir()), [target])
 
     def test_crisp_installs_safely_and_reuses_existing_binary(self):
+        import hashlib
         import zipfile
         with tempfile.TemporaryDirectory() as tmp, io.BytesIO() as bundle:
             root = Path(tmp)
@@ -63,10 +64,20 @@ class ASRSetupTests(unittest.TestCase):
                 zf.writestr("crispasr-cuda/crispasr.exe", b"exe")
                 zf.writestr("crispasr-cuda/cuda.dll", b"dll")
                 zf.writestr("../../evil.dll", b"nope")
-            bundle.seek(0)
+            raw_bytes = bundle.getvalue()
+            good_sha = hashlib.sha256(raw_bytes).hexdigest()
+
+            # Tampered archive must be rejected before extraction
             with patch.object(setup_asr, "BIN", root), patch.object(
-                setup_asr, "urlopen", return_value=bundle,
-            ) as fetch:
+                setup_asr, "CRISP_SHA256", "0" * 64,
+            ), patch.object(setup_asr, "urlopen", side_effect=lambda *a, **k: io.BytesIO(raw_bytes)):
+                with self.assertRaises(ValueError):
+                    setup_asr.prepare_crisp()
+            self.assertFalse((root / "crispasr").exists())
+
+            with patch.object(setup_asr, "BIN", root), patch.object(
+                setup_asr, "CRISP_SHA256", good_sha,
+            ), patch.object(setup_asr, "urlopen", side_effect=lambda *a, **k: io.BytesIO(raw_bytes)) as fetch:
                 exe1 = setup_asr.prepare_crisp()
                 exe2 = setup_asr.prepare_crisp()
                 fetch.assert_called_once()
@@ -74,6 +85,19 @@ class ASRSetupTests(unittest.TestCase):
                 self.assertTrue(exe1.is_file())
                 self.assertTrue((root / "crispasr" / "cuda.dll").is_file())
                 self.assertFalse((root / "evil.dll").exists())
+
+    def test_upsert_dotenv_preserves_existing_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text("VS_FASTER_MODEL=large-v3\n", encoding="utf-8")
+            added = setup_asr.upsert_dotenv(
+                {"VS_ASR_ENGINE": "faster-whisper", "VS_FASTER_MODEL": "medium"},
+                env_path=env_file,
+            )
+            self.assertEqual(added, ["VS_ASR_ENGINE"])
+            text = env_file.read_text(encoding="utf-8")
+            self.assertIn("VS_FASTER_MODEL=large-v3", text)
+            self.assertIn("VS_ASR_ENGINE=faster-whisper", text)
 
     def test_cn_mirror_candidates_and_fallback(self):
         with patch.dict(os.environ, {"VS_MIRROR": "cn", "VS_GITHUB_MIRROR": "https://custom.mirror"}, clear=False):

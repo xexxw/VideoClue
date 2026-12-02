@@ -63,7 +63,7 @@ VideoClue 的 MCP 服务走标准 stdio JSON-RPC 2.0，一条命令即可适配�
 | **Codex** | `python3 workbuddy_setup.py --client codex --print-config` | 打印 `~/.codex/config.toml` 的 `[mcp_servers.videoclue]` 片段 |
 | **DSH（DeepSeek Harness）** | `python3 workbuddy_setup.py --client dsh --print-config` | 打印 DSH MCP 面板可导入的 JSON 与 `skills/videoclue` 挂载路径 |
 | **WorkBuddy** | `python3 workbuddy_setup.py --update` | 写入 `~/.workbuddy/mcp.json` 与 Skill（支持 `sh setup.sh` / `一键安装.bat`） |
-| **其他 MCP 客户端** | `python3 workbuddy_setup.py --client generic --print-config` | 打印通用 stdio MCP JSON（仓库已附标准 [server.json](server.json) 元数据） |
+| **其他 MCP 客户端** | `python3 workbuddy_setup.py --client generic --print-config` | 打印通用 stdio MCP JSON |
 
 > 桥接模式（`VS_LLM_MODE=agent`，兼容旧值 `workbuddy` / `bridge`）复用当前宿主 Agent 模型；若想在 CLI 或 Web UI 中独立调用总结/问答，可在 `.env` 中配置 OpenAI 兼容 LLM（参考 [.env.example](.env.example)）。
 

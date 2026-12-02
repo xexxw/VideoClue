@@ -170,14 +170,18 @@ def dispatch(args) -> None:
     from .pipeline import VideoSeekService
     service = VideoSeekService()
     if args.cmd == "process":
-        out(service.process_url(args.url, args.force, args.summarize, args.level))
+        result = service.process_url(args.url, args.force, args.summarize, args.level)
+        out(result)
+        return 1 if (result.get("errors") and not result.get("processed") and not result.get("skipped")) else 0
     elif args.cmd == "discover":
         out(service.discover(args.url, args.limit, args.since, args.min_duration, args.max_duration))
     elif args.cmd == "batch-import":
-        out(service.process_batch(
+        result = service.process_batch(
             args.urls, collection_title=args.collection_title, force=args.force,
             subtitle_only=args.subtitle_only, summarize=args.summarize, level=args.level,
-        ))
+        )
+        out(result)
+        return 1 if (result.get("errors") and not result.get("processed") and not result.get("skipped")) else 0
     elif args.cmd == "delete":
         out(service.delete_video(args.key))
     elif args.cmd == "import-file":

@@ -140,7 +140,7 @@ class Store:
                         f"USING fts5(text, video_key UNINDEXED, start UNINDEXED, tokenize='{tokenizer}')"
                     )
                     self.fts_enabled = True
-                    self.fts_tokenizer = tokenizer
+                    self.fts_tokenizer = self._detect_fts_tokenizer(conn) or tokenizer
                     break
                 except sqlite3.OperationalError:
                     continue
@@ -149,6 +149,16 @@ class Store:
                 stored = conn.execute("SELECT COUNT(*) FROM segments").fetchone()[0]
                 if indexed != stored:
                     self._rebuild_fts(conn)  # FTS5 became available after data was written
+
+    @staticmethod
+    def _detect_fts_tokenizer(conn: sqlite3.Connection) -> str:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='segments_fts'"
+        ).fetchone()
+        if not row or not row[0]:
+            return ""
+        match = re.search(r"tokenize\s*=\s*['\"]?([A-Za-z0-9_]+)", row[0], re.I)
+        return match.group(1).lower() if match else "unicode61"
 
     @staticmethod
     def _ensure_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
@@ -516,4 +526,5 @@ class Store:
                 "collections": count("collections"),
                 "summaries": count("summaries"),
                 "fts5": self.fts_enabled,
+                "fts_tokenizer": self.fts_tokenizer,
             }

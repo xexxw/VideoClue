@@ -233,10 +233,6 @@ class ASRUpdateAndMultiAgentTests(unittest.TestCase):
             self.assertIn("videoclue", proc.stdout)
             self.assertIn("workbuddy_launch.py", proc.stdout)
             self.assertIn(f'"VS_LLM_MODE": "{expected_mode}"', proc.stdout)
-        from vs_core import __version__
-        manifest = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], __version__)
-        self.assertEqual(manifest["name"], "io.github.xexxw/videoclue")
         codex = subprocess.run(
             [sys.executable, str(ROOT / "workbuddy_setup.py"), "--client", "codex", "--print-config"],
             capture_output=True, text=True, encoding="utf-8", timeout=10, check=True,
@@ -299,6 +295,60 @@ class ASRUpdateAndMultiAgentTests(unittest.TestCase):
                 self.assertTrue(Path(res["file"]).is_file())
                 self.assertGreater(res["bytes"], 0)
                 self.assertEqual(res["label"], "00:00")
+
+                # Chinese filenames & sub-second captures must not collide
+                mp4_a = Path(tmp) / "甲.mp4"
+                mp4_b = Path(tmp) / "乙.mp4"
+                shutil.copyfile(mp4, mp4_a)
+                shutil.copyfile(mp4, mp4_b)
+                r1 = svc.capture_frame(str(mp4_a), 0.1)
+                r2 = svc.capture_frame(str(mp4_b), 0.2)
+                r3 = svc.capture_frame(str(mp4_a), 0.2)
+                self.assertEqual(len({r1["file"], r2["file"], r3["file"]}), 3)
+                for item in (r1, r2, r3):
+                    self.assertTrue(Path(item["file"]).is_file())
+
+    def test_cli_batch_import_all_failed_exits_nonzero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ | service_env(tmp)
+            proc = subprocess.run(
+                [sys.executable, "-m", "vs_core", "batch-import", "ftp://invalid.example/nope"],
+                cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(proc.returncode, 1)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["processed"], [])
+            self.assertEqual(payload["errors"][0]["code"], "unsupported_url")
+
+    def test_interrupted_processing_job_becomes_terminal_failed_after_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, service_env(tmp)):
+                svc1 = VideoSeekService()
+                svc1.store.set_job("zombie-1", "batch", "BATCH", "PROCESSING", "step 1/3")
+                svc2 = VideoSeekService()
+                res = svc2.get_job_result("zombie-1")
+                self.assertEqual(res["status"], "FAILED")
+                self.assertEqual(res["error"]["code"], "interrupted")
+                self.assertEqual(svc2.store.get_job("zombie-1")["status"], "FAILED")
+
+    def test_store_reports_real_unicode61_tokenizer_on_legacy_db(self):
+        import sqlite3
+        from vs_core.store import Store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "legacy.db"
+            conn = sqlite3.connect(db)
+            conn.execute(
+                "CREATE VIRTUAL TABLE segments_fts "
+                "USING fts5(text, video_key UNINDEXED, start UNINDEXED, tokenize='unicode61')"
+            )
+            conn.commit()
+            conn.close()
+
+            store = Store(db)
+            self.assertTrue(store.fts_enabled)
+            self.assertEqual(store.fts_tokenizer, "unicode61")
+            self.assertEqual(store.stats()["fts_tokenizer"], "unicode61")
 
 
 if __name__ == "__main__":

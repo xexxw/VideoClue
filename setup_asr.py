@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import platform
@@ -27,6 +28,7 @@ CRISP_RELEASE_URL = (
     "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.55/"
     "crispasr-windows-x86_64-cuda.zip"
 )
+CRISP_SHA256 = "1ffe6eea9b1705f4585bd47fda83996a416e6918baac6f91bb2cd20350eb77a2"
 CN_PIP_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple"
 CN_HF_ENDPOINT = "https://hf-mirror.com"
 CN_GITHUB_MIRRORS = ("https://gh-proxy.com/", "https://ghfast.top/")
@@ -194,8 +196,43 @@ def prepare_onnx(*, mirror: str = "official") -> None:
         payload.rename(target)
 
 
+def verify_sha256(path: Path, expected: str) -> None:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    actual = digest.hexdigest().lower()
+    if actual != expected.lower():
+        path.unlink(missing_ok=True)
+        raise ValueError(f"SHA-256 mismatch for {path.name}: expected {expected}, got {actual}")
+
+
+def upsert_dotenv(entries: dict[str, str], env_path: Path | None = None) -> list[str]:
+    """Append missing KEY=VALUE entries to .env without overwriting user-configured keys."""
+    target = env_path or (ROOT / ".env")
+    existing_text = target.read_text(encoding="utf-8-sig") if target.is_file() else ""
+    existing_keys: set[str] = set()
+    for line in existing_text.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            existing_keys.add(stripped.split("=", 1)[0].strip().removeprefix("export ").strip())
+    added: list[str] = []
+    lines_to_add: list[str] = []
+    for key, value in entries.items():
+        if key not in existing_keys:
+            lines_to_add.append(f"{key}={value}")
+            added.append(key)
+    if lines_to_add:
+        prefix = "\n" if existing_text and not existing_text.endswith("\n") else ""
+        target.write_text(existing_text + prefix + "\n".join(lines_to_add) + "\n", encoding="utf-8")
+    return added
+
+
 def prepare_crisp(*, mirror: str = "official") -> Path:
-    """Download and extract CrispASR Windows CUDA binary + DLLs into bin/crispasr/."""
+    """Download, verify SHA-256 and extract CrispASR Windows CUDA binary + DLLs into bin/crispasr/."""
     target = BIN / "crispasr"
     exe = target / "crispasr.exe"
     if exe.is_file():
@@ -205,6 +242,7 @@ def prepare_crisp(*, mirror: str = "official") -> Path:
     with TemporaryDirectory(prefix=".crisp-", dir=BIN) as tmp:
         archive_path = Path(tmp) / "crispasr.zip"
         download_file(CRISP_RELEASE_URL, archive_path, mirror=mirror, timeout=120)
+        verify_sha256(archive_path, CRISP_SHA256)
         payload = Path(tmp) / "payload"
         payload.mkdir()
         root_resolved = payload.resolve()
@@ -237,14 +275,16 @@ def prepare_cuda_whisper(*, mirror: str = "official") -> Path:
         extra_packages=("nvidia-cublas-cu12", "nvidia-cuda-runtime-cu12"),
         env_dir=ROOT / ".venv-asr",
     )
-    print(
-        "\nRecommended .env entries for faster-whisper CUDA:\n"
-        "  VS_ASR_ENGINE=faster-whisper\n"
-        "  VS_FASTER_DEVICE=cuda\n"
-        "  VS_FASTER_MODEL=medium\n"
-        + (f"  HF_ENDPOINT={CN_HF_ENDPOINT}\n" if mirror == "cn" else ""),
-        flush=True,
-    )
+    defaults = {
+        "VS_ASR_ENGINE": "faster-whisper",
+        "VS_FASTER_DEVICE": "cuda",
+        "VS_FASTER_MODEL": "medium",
+    }
+    if mirror == "cn":
+        defaults["HF_ENDPOINT"] = CN_HF_ENDPOINT
+    added = upsert_dotenv(defaults)
+    if added:
+        print(f"Updated .env with: {', '.join(added)}", flush=True)
     return python
 
 
