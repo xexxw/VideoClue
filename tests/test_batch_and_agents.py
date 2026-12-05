@@ -369,6 +369,61 @@ class ASRUpdateAndMultiAgentTests(unittest.TestCase):
             self.assertEqual(store.fts_tokenizer, "unicode61")
             self.assertEqual(store.stats()["fts_tokenizer"], "unicode61")
 
+    def test_bilibili_cookies_file_charging_flag_and_preview_guard(self):
+        import wave
+        from vs_core.errors import AuthRequired
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cookies = Path(tmp) / "bili_cookies.txt"
+            cookies.write_text(
+                "# Netscape HTTP Cookie File\n"
+                "#HttpOnly_.bilibili.com\tTRUE\t/\tTRUE\t0\tSESSDATA\tfull-sess\n"
+                ".bilibili.com\tTRUE\t/\tFALSE\t0\tDedeUserID\t12345\n"
+                ".bilibili.com\tTRUE\t/\tFALSE\t0\tbili_jct\tcsrf999\n"
+                ".other.com\tTRUE\t/\tFALSE\t0\tIGNORED\tbad\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, service_env(tmp) | {"VS_BILI_COOKIES_FILE": str(cookies)}):
+                svc = VideoSeekService()
+                self.assertTrue(svc.settings.has_bili_auth)
+                hdr = svc.settings.bili_cookie_header()
+                self.assertIn("SESSDATA=full-sess", hdr)
+                self.assertIn("DedeUserID=12345", hdr)
+                self.assertIn("bili_jct=csrf999", hdr)
+                self.assertNotIn("IGNORED", hdr)
+
+                # Preview-clip truncation guard: 20-minute video returning 10-second WAV must raise AuthRequired
+                adapter = BilibiliAdapter(svc.settings, svc.client)
+                short_wav = Path(tmp) / "preview.wav"
+                with wave.open(str(short_wav), "wb") as w:
+                    w.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                    w.writeframes(b"\x00\x00" * 16000 * 10)  # 10s
+                ref = VideoRef("bilibili", "BV1charge0001", "https://www.bilibili.com/video/BV1charge0001",
+                               "充电长视频", duration=1200.0)
+                with patch("vs_core.adapters.bilibili.download_audio", return_value=short_wav) as dl:
+                    with self.assertRaises(AuthRequired) as ctx:
+                        adapter.fetch_audio(ref, short_wav)
+                    self.assertEqual(ctx.exception.context.get("reason"), "preview_only")
+                    self.assertEqual(dl.call_args.kwargs["cookies_file"], cookies)
+
+                # Charging flag surfaced in discover()
+                payload = {
+                    "code": 0,
+                    "data": {
+                        "page": {"count": 1},
+                        "list": {"vlist": [{
+                            "bvid": "BV1charge0002", "title": "充电专属分析", "author": "测试UP",
+                            "length": "20:00", "created": 1767225600, "description": "专属内容",
+                            "is_charging_arc": True,
+                        }]},
+                    },
+                }
+                with patch("vs_core.pipeline.resolve", return_value=adapter), \
+                        patch.object(adapter, "_signed", side_effect=lambda p: p), \
+                        patch.object(adapter.client, "get_json", return_value=payload):
+                    found = svc.discover("https://space.bilibili.com/12345/video", limit=5)
+                self.assertTrue(found["videos"][0]["is_charging"])
+
 
 if __name__ == "__main__":
     unittest.main()

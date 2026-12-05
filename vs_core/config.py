@@ -115,6 +115,8 @@ class Settings:
     http_timeout: int
     user_agent: str
 
+    bili_cookies_file: str = ""
+
     asr_profile: str = "auto"
     qwen_python: str = ""
     qwen_mlx_model: str = ""
@@ -146,7 +148,38 @@ class Settings:
 
     @property
     def has_bili_auth(self) -> bool:
-        return bool(self.bili_sessdata)
+        if self.bili_sessdata:
+            return True
+        if self.bili_cookies_file:
+            return Path(self.bili_cookies_file).expanduser().is_file()
+        return False
+
+    def bili_cookie_header(self) -> str:
+        """Build a Bilibili Cookie header from VS_BILI_COOKIES_FILE (full cookies) or VS_BILI_SESSDATA."""
+        pairs: dict[str, str] = {}
+        if self.bili_cookies_file:
+            cookie_path = Path(self.bili_cookies_file).expanduser()
+            if cookie_path.is_file():
+                try:
+                    for raw in cookie_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                        line = raw.strip()
+                        if not line or (line.startswith("#") and not line.startswith("#HttpOnly_")):
+                            continue
+                        if line.startswith("#HttpOnly_"):
+                            line = line[len("#HttpOnly_"):]
+                        parts = line.split("\t")
+                        if len(parts) < 7:
+                            continue
+                        domain = parts[0].lstrip(".").lower()
+                        if domain == "bilibili.com" or domain.endswith(".bilibili.com"):
+                            name, val = parts[5].strip(), parts[6].strip()
+                            if name and val:
+                                pairs[name] = val
+                except OSError:
+                    pass
+        if self.bili_sessdata and "SESSDATA" not in pairs:
+            pairs["SESSDATA"] = self.bili_sessdata
+        return "; ".join(f"{k}={v}" for k, v in pairs.items())
 
     @property
     def has_cloud_asr(self) -> bool:
@@ -300,6 +333,7 @@ def load_settings() -> Settings:
         asr_max_mb=_int("VS_ASR_MAX_MB", 25),
         asr_split_minutes=_int("VS_ASR_SPLIT_MINUTES", 12),
         bili_sessdata=_get("VS_BILI_SESSDATA"),
+        bili_cookies_file=_get("VS_BILI_COOKIES_FILE"),
         yt_cookies_file=_get("VS_YT_COOKIES_FILE"),
         ytdlp_bin=_binary("VS_YTDLP_BIN", "yt-dlp", qwen_env.parent, asr_env.parent),
         ytdlp_js_runtime=_get("VS_YTDLP_JS_RUNTIME"),
@@ -385,7 +419,7 @@ def probe_environment(settings: Settings, online: bool = False) -> dict:
     else:
         req = urllib.request.Request(
             "https://api.bilibili.com/x/web-interface/nav",
-            headers={"Cookie": f"SESSDATA={settings.bili_sessdata}",
+            headers={"Cookie": settings.bili_cookie_header(),
                      "User-Agent": settings.user_agent},
         )
         try:

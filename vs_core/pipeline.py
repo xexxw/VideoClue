@@ -272,6 +272,7 @@ class VideoSeekService:
                 "published_at": v.published_at,
                 "description": v.description[:240],
                 "already_ingested": v.key in ingested,
+                **({"is_charging": bool(v.extra["is_charging"])} if "is_charging" in v.extra else {}),
             }
             for v in filtered
         ]

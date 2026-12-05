@@ -8,6 +8,7 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+import wave
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -71,8 +72,9 @@ class BilibiliAdapter(SourceAdapter):
 
     def _headers(self) -> dict:
         headers = {"Referer": "https://www.bilibili.com/", "Origin": "https://www.bilibili.com"}
-        if self.settings.has_bili_auth:
-            headers["Cookie"] = f"SESSDATA={self.settings.bili_sessdata}"
+        cookie = self.settings.bili_cookie_header()
+        if cookie:
+            headers["Cookie"] = cookie
         return headers
 
     # ---- WBI ----------------------------------------------------------------
@@ -143,6 +145,8 @@ class BilibiliAdapter(SourceAdapter):
         author = str((data.get("owner") or {}).get("name") or "")
         published_at = _fmt_epoch(data.get("pubdate"))
         description = str(data.get("desc") or "")[:500]
+        is_charging = bool(data.get("is_upower_exclusive") or data.get("is_upower_preview")
+                           or (data.get("rights") or {}).get("arc_pay"))
 
         def ref(cid, page: int, page_title: str = "", bvid: str | None = None, duration: float = 0) -> VideoRef:
             vid = bvid or (bvid_match.group(1) if bvid_match else f"av{avid_match.group(1)}")
@@ -151,7 +155,7 @@ class BilibiliAdapter(SourceAdapter):
                 platform="bilibili", video_id=key, url=f"https://www.bilibili.com/video/{vid}?p={page}",
                 title=page_title or title, duration=float(duration or data.get("duration", 0)),
                 cid=str(cid), page=page, author=author, published_at=published_at,
-                description=description, extra={"bvid": vid},
+                description=description, extra={"bvid": vid, "is_charging": is_charging},
             )
 
         if len(pages) > 1:
@@ -199,6 +203,11 @@ class BilibiliAdapter(SourceAdapter):
                 author = str(item.get("author") or author_name)
                 if author and not author_name:
                     author_name = author
+                is_charging = bool(
+                    item.get("is_charging_arc")
+                    or (item.get("elec_arc_type") or 0) > 0
+                    or item.get("is_upower_exclusive")
+                )
                 videos.append(VideoRef(
                     platform="bilibili", video_id=bvid,
                     url=f"https://www.bilibili.com/video/{bvid}",
@@ -210,7 +219,7 @@ class BilibiliAdapter(SourceAdapter):
                     author=author,
                     published_at=_fmt_epoch(item.get("created")),
                     description=str(item.get("description") or "")[:500],
-                    extra={"bvid": bvid, "mid": mid, "play": item.get("play", 0)},
+                    extra={"bvid": bvid, "mid": mid, "play": item.get("play", 0), "is_charging": is_charging},
                 ))
                 if len(videos) >= limit:
                     break
@@ -371,24 +380,36 @@ class BilibiliAdapter(SourceAdapter):
             raise SubtitleNotFound("unexpected subtitle payload", key=video.key) from exc
         return (segments, chosen.get("lan", "zh")) if segments else None
 
-    def _fetch_subtitle_via_ytdlp(self, video: VideoRef) -> tuple[list[Segment], str]:
-        """Fallback when the player API returns no track / an empty auth_key URL."""
+    def _ytdlp_cookies(self) -> tuple[Path | None, bool]:
+        """Return (cookies_path, should_unlink). Prefer full VS_BILI_COOKIES_FILE over single SESSDATA."""
+        if self.settings.bili_cookies_file:
+            explicit = Path(self.settings.bili_cookies_file).expanduser()
+            if explicit.is_file():
+                return explicit, False
+        if not self.settings.bili_sessdata:
+            return None, False
         fd, tmp = tempfile.mkstemp(prefix="vs-bili-", suffix=".txt")
         tmp_path = Path(tmp)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(
+                "# Netscape HTTP Cookie File\n.bilibili.com\tTRUE\t/\tTRUE\t0\tSESSDATA\t"
+                + self.settings.bili_sessdata + "\n"
+            )
+        return tmp_path, True
+
+    def _fetch_subtitle_via_ytdlp(self, video: VideoRef) -> tuple[list[Segment], str]:
+        """Fallback when the player API returns no track / an empty auth_key URL."""
         workdir = self.settings.data_dir / "cache" / "subs" / re.sub(r"[^A-Za-z0-9_-]", "_", video.video_id)
+        cookies_path, should_unlink = self._ytdlp_cookies()
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(
-                    "# Netscape HTTP Cookie File\n.bilibili.com\tTRUE\t/\tTRUE\t0\tSESSDATA\t"
-                    + self.settings.bili_sessdata + "\n"
-                )
             files = fetch_subtitle_files(self.settings, video.url, workdir, "ai-zh,zh-CN,zh-Hans,zh",
-                                         cookies_file=tmp_path)
+                                         cookies_file=cookies_path)
         except (SourceError, OSError) as exc:
             raise SubtitleNotFound("no subtitle via API or yt-dlp fallback",
                                    key=video.key, detail=str(exc)[:160]) from exc
         finally:
-            tmp_path.unlink(missing_ok=True)
+            if should_unlink and cookies_path:
+                cookies_path.unlink(missing_ok=True)
         for path in files:
             try:
                 segments = parse_auto(path.read_text(encoding="utf-8", errors="replace"))
@@ -437,24 +458,36 @@ class BilibiliAdapter(SourceAdapter):
         data = self._view({"bvid": bvid})
         return str(data.get("cid", ""))
 
+    @staticmethod
+    def _wav_duration(path: Path) -> float:
+        try:
+            with wave.open(str(path), "rb") as handle:
+                rate = handle.getframerate()
+                return handle.getnframes() / float(rate) if rate else 0.0
+        except (OSError, wave.Error):
+            return 0.0
+
     # ---- audio --------------------------------------------------------------
     def fetch_audio(self, video: VideoRef, dest: Path) -> Path:
         extra = ["--add-header", "Referer:https://www.bilibili.com/"]
-        if not self.settings.has_bili_auth:
-            return download_audio(self.settings, video.url, dest, extra_args=extra)
-        # SESSDATA must never be persisted in the data directory.
-        fd, tmp = tempfile.mkstemp(prefix="vs-bili-", suffix=".txt")
-        tmp_path = Path(tmp)
+        cookies_path, should_unlink = self._ytdlp_cookies()
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(
-                    "# Netscape HTTP Cookie File\n.bilibili.com\tTRUE\t/\tTRUE\t0\tSESSDATA\t"
-                    + self.settings.bili_sessdata + "\n"
-                )
-            return download_audio(self.settings, video.url, dest,
-                                  extra_args=extra, cookies_file=tmp_path)
+            wav = download_audio(self.settings, video.url, dest,
+                                 extra_args=extra, cookies_file=cookies_path)
         finally:
-            tmp_path.unlink(missing_ok=True)
+            if should_unlink and cookies_path:
+                cookies_path.unlink(missing_ok=True)
+        # Guard against silently ingesting a short preview clip for charging/VIP videos.
+        if video.duration >= 180:
+            actual = self._wav_duration(wav)
+            if 0 < actual < video.duration * 0.5 and (video.duration - actual) >= 60:
+                raise AuthRequired(
+                    "downloaded Bilibili audio looks like a preview clip; provide fresh full "
+                    "VS_BILI_COOKIES_FILE and confirm your account has charging/VIP access",
+                    platform="bilibili", reason="preview_only",
+                    expected_seconds=round(video.duration, 1), actual_seconds=round(actual, 1),
+                )
+        return wav
 
 
 def _subtitle_rank(item: dict) -> int:

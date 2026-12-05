@@ -35,6 +35,7 @@ def _redacted(settings: Settings) -> dict:
         "asr_max_mb": settings.asr_max_mb,
         "asr_split_minutes": settings.asr_split_minutes,
         "bili_sessdata": "***" if settings.bili_sessdata else "",
+        "bili_cookies_file": settings.bili_cookies_file,
         "yt_cookies_file": settings.yt_cookies_file,
         "ytdlp_bin": settings.ytdlp_bin,
         "ffmpeg_bin": settings.ffmpeg_bin,
