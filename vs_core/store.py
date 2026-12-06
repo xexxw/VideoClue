@@ -126,6 +126,7 @@ class Store:
         self.fts_enabled = False
         self.fts_tokenizer = ""
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA)
             self._ensure_columns(conn, "videos", {
                 "author": "TEXT NOT NULL DEFAULT ''",
@@ -185,7 +186,7 @@ class Store:
         # Without an explicit close, Windows keeps the DB file locked.
         conn = sqlite3.connect(self.db_path, timeout=15)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=15000")
         conn.execute("PRAGMA foreign_keys=ON")
         try:
             yield conn
@@ -217,7 +218,9 @@ class Store:
                 transcript_source, language, updated_at)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(key) DO UPDATE SET
-                 title=excluded.title, duration=excluded.duration, cid=excluded.cid,
+                 title=excluded.title,
+                 duration=CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE videos.duration END,
+                 cid=COALESCE(NULLIF(excluded.cid,''), videos.cid),
                  collection_id=COALESCE(excluded.collection_id, videos.collection_id),
                  collection_title=COALESCE(excluded.collection_title, videos.collection_title),
                  author=COALESCE(NULLIF(excluded.author,''), videos.author),
@@ -281,9 +284,13 @@ class Store:
                     "INSERT INTO segments_fts(rowid,text,video_key,start) "
                     "SELECT id,text,video_key,start FROM segments WHERE video_key=?", (video.key,),
                 )
+            seg_end = segments[-1].end if segments else 0.0
+            row = conn.execute("SELECT duration FROM videos WHERE key=?", (video.key,)).fetchone()
+            stored_dur = float(row["duration"] or 0.0) if row else 0.0
+            resolved_duration = float(video.duration or 0.0) or stored_dur or seg_end
             conn.execute(
                 "UPDATE videos SET transcript_source=?, language=?, duration=?, updated_at=? WHERE key=?",
-                (source, language, segments[-1].end if segments else 0.0, _now(), video.key),
+                (source, language, resolved_duration, _now(), video.key),
             )
         return len(segments)
 

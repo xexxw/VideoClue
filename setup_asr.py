@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -13,7 +14,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 import time
 from urllib.error import URLError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 import venv
 import zipfile
 
@@ -29,6 +30,12 @@ CRISP_RELEASE_URL = (
     "crispasr-windows-x86_64-cuda.zip"
 )
 CRISP_SHA256 = "1ffe6eea9b1705f4585bd47fda83996a416e6918baac6f91bb2cd20350eb77a2"
+CRISP_ALIGNER_FILE = "qwen3-forced-aligner-0.6b-q8_0.gguf"
+CRISP_MODELS = (
+    ("qwen3-asr-1.7b-q8_0.gguf", "cstr/qwen3-asr-1.7b-GGUF"),
+    (CRISP_ALIGNER_FILE, "cstr/qwen3-forced-aligner-0.6b-GGUF"),
+    ("ggml-silero-v6.2.0.bin", "ggml-org/whisper-vad"),
+)
 CN_PIP_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple"
 CN_HF_ENDPOINT = "https://hf-mirror.com"
 CN_GITHUB_MIRRORS = ("https://gh-proxy.com/", "https://ghfast.top/")
@@ -268,6 +275,117 @@ def prepare_crisp(*, mirror: str = "official") -> Path:
     return target / "crispasr.exe"
 
 
+def hf_file_url(repo: str, filename: str, mirror: str = "official") -> str:
+    endpoint = os.environ.get("HF_ENDPOINT", "").strip()
+    if not endpoint:
+        endpoint = CN_HF_ENDPOINT if mirror == "cn" else "https://huggingface.co"
+    return f"{endpoint.rstrip('/')}/{repo}/resolve/main/{filename}"
+
+
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.I)
+
+
+def download_resumable(url: str, dest: Path, timeout: int = 120) -> None:
+    """Download a large file via a .part staging file with strict Range/length validation."""
+    part = dest.with_name(dest.name + ".part")
+    offset = part.stat().st_size if part.is_file() else 0
+    headers = {"User-Agent": "VideoClue-setup"}
+    if offset > 0:
+        headers["Range"] = f"bytes={offset}-"
+    print(f"Downloading {url}" + (f" (resume from {offset / (1024 * 1024):.1f} MiB)" if offset else ""), flush=True)
+    req = Request(url, headers=headers)
+    start = time.monotonic()
+    last_log = start
+    with urlopen(req, timeout=timeout) as source:
+        status = getattr(source, "status", 200)
+        resp_headers = getattr(source, "headers", None)
+        raw_cl = resp_headers.get("Content-Length") if resp_headers else None
+        raw_cr = resp_headers.get("Content-Range") if resp_headers else None
+        expected_len: int | None = None
+        if raw_cl is not None:
+            try:
+                expected_len = int(str(raw_cl).strip())
+            except ValueError as exc:
+                raise OSError(f"invalid Content-Length for {dest.name}: {raw_cl!r}") from exc
+        expected_total: int | None = None
+        if status == 206 and offset > 0:
+            match = _CONTENT_RANGE_RE.match(str(raw_cr or "").strip())
+            if not match:
+                part.unlink(missing_ok=True)
+                raise OSError(f"resume failed for {dest.name}: missing or invalid Content-Range ({raw_cr!r})")
+            range_start, range_end = int(match.group(1)), int(match.group(2))
+            if range_start != offset or range_end < range_start:
+                part.unlink(missing_ok=True)
+                raise OSError(
+                    f"resume offset mismatch for {dest.name}: expected {offset}, got Content-Range={raw_cr!r}"
+                )
+            range_span = range_end - range_start + 1
+            if expected_len is not None and expected_len != range_span:
+                part.unlink(missing_ok=True)
+                raise OSError(
+                    f"resume length mismatch for {dest.name}: Content-Length={expected_len}, Content-Range={raw_cr!r}"
+                )
+            expected_len = range_span
+            if match.group(3) != "*":
+                expected_total = int(match.group(3))
+            mode = "ab"
+            base = offset
+        elif status == 200:
+            mode = "wb"
+            base = 0
+        else:
+            raise OSError(f"unexpected HTTP status {status} for {dest.name}")
+
+        received = 0
+        with part.open(mode) as handle:
+            while True:
+                chunk = source.read(262144)
+                if not chunk:
+                    break
+                handle.write(chunk)
+                received += len(chunk)
+                now = time.monotonic()
+                if now - last_log >= 5.0:
+                    elapsed = max(0.001, now - start)
+                    rate_kb = received / 1024 / elapsed
+                    print(f"  {(base + received) / (1024 * 1024):.1f} MiB ({rate_kb:.0f} KiB/s)", flush=True)
+                    last_log = now
+
+    if expected_len is not None and received != expected_len:
+        raise OSError(f"incomplete download for {dest.name}: received {received} of {expected_len} bytes")
+    if received == 0 and (expected_len is None or expected_len > 0):
+        raise OSError(f"empty download for {dest.name}")
+    if expected_total is not None and part.stat().st_size != expected_total:
+        raise OSError(
+            f"incomplete file size for {dest.name}: have {part.stat().st_size} of {expected_total} bytes"
+        )
+    part.replace(dest)
+
+
+def prepare_crisp_models(
+    *,
+    mirror: str = "official",
+    cache_dir: Path | None = None,
+    env_path: Path | None = None,
+) -> Path:
+    """Pre-download CrispASR GGUF + Silero VAD models (using hf-mirror when mirror='cn')."""
+    target = cache_dir or (MODELS / "crispasr")
+    target.mkdir(parents=True, exist_ok=True)
+    for filename, repo in CRISP_MODELS:
+        dest = target / filename
+        if dest.is_file() and dest.stat().st_size > 0:
+            print(f"Reusing {dest}", flush=True)
+            continue
+        download_resumable(hf_file_url(repo, filename, mirror), dest, timeout=120)
+    defaults = {"VS_CRISP_ALIGNER": CRISP_ALIGNER_FILE}
+    if mirror == "cn":
+        defaults["HF_ENDPOINT"] = CN_HF_ENDPOINT
+    added = upsert_dotenv(defaults, env_path=env_path)
+    if added:
+        print(f"Updated .env with: {', '.join(added)}", flush=True)
+    return target
+
+
 def prepare_cuda_whisper(*, mirror: str = "official") -> Path:
     """Fast PyPI/HF-only CUDA GPU setup (bypasses large GitHub Release archives)."""
     python = prepare_runtime(
@@ -325,6 +443,7 @@ def main() -> int:
                 raise ValueError("NVIDIA GPU not visible to nvidia-smi; install/update NVIDIA driver first.")
             prepare_runtime(None, None, mirror=mirror)
             prepare_crisp(mirror=mirror)
+            prepare_crisp_models(mirror=mirror)
         else:
             prepare_runtime("sherpa-onnx", "2.0.3", mirror=mirror)
             prepare_onnx(mirror=mirror)

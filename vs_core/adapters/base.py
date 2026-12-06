@@ -16,6 +16,7 @@ class ParsedSource:
     collection_id: str | None = None
     collection_title: str = ""
     total: int = 0
+    selected: VideoRef | None = None
 
     @property
     def is_collection(self) -> bool:

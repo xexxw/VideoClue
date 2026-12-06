@@ -16,7 +16,7 @@ from vs_core.adapters.bilibili import BilibiliAdapter
 from vs_core.adapters.youtube import YouTubeAdapter
 from vs_core.asr_profiles import baseline_freshness, check_upstream_updates
 from vs_core.config import load_settings
-from vs_core.errors import SubtitleNotFound
+from vs_core.errors import AuthRequired, SourceError, SubtitleNotFound
 from vs_core.http import HttpClient
 from vs_core.models import Segment, VideoRef
 from vs_core.pipeline import VideoSeekService
@@ -179,14 +179,122 @@ class DiscoveryAndBatchTests(unittest.TestCase):
                     self.assertTrue(cancel_res["cancelling"])
                     proceed.set()
                     import time
-                    for _ in range(100):
+                    for _ in range(250):
                         st = svc.get_job_result(job_id)
                         if st and st["status"] != "PROCESSING":
                             break
                         time.sleep(0.02)
                 self.assertEqual(st["status"], "CANCELLED")
+                self.assertEqual(st["result"]["errors"], [])
                 self.assertEqual(len(st["result"]["processed"]), 1)
                 self.assertTrue(st["result"]["cancelled"])
+
+    def test_process_batch_selects_matching_bv_in_ugc_season(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, service_env(tmp)):
+            svc = VideoSeekService()
+            adapter = BilibiliAdapter(svc.settings, svc.client)
+            view_payload = {
+                "title": "目标充电视频", "duration": 780, "cid": 222,
+                "owner": {"mid": 109187896, "name": "朝阳不吐不快"},
+                "pubdate": 1767225600, "desc": "第二集简介", "is_upower_exclusive": True,
+                "pages": [{"cid": 222, "part": "P1", "duration": 780}],
+                "ugc_season": {
+                    "id": 888, "title": "系列合集",
+                    "sections": [{"episodes": [
+                        {"bvid": "BV1season001", "cid": 111, "title": "第一集", "duration": 600},
+                        {"bvid": "BV1season002", "cid": 0, "title": "目标充电视频", "duration": 0},
+                    ]}],
+                },
+            }
+            fetched: list[VideoRef] = []
+
+            def fake_subtitle(video: VideoRef):
+                fetched.append(video)
+                return [Segment(0, 5, f"字幕-{video.video_id}")], "zh"
+
+            with patch("vs_core.pipeline.resolve", return_value=adapter), \
+                    patch.object(adapter, "_view", return_value=view_payload), \
+                    patch.object(adapter, "fetch_subtitle", side_effect=fake_subtitle):
+                batch = svc.process_batch(["https://www.bilibili.com/video/BV1season002"])
+            self.assertEqual(batch["errors"], [])
+            self.assertEqual(len(batch["processed"]), 1)
+            self.assertEqual(batch["processed"][0]["key"], "bilibili:BV1season002")
+            self.assertEqual(len(fetched), 1)
+            self.assertEqual(fetched[0].video_id, "BV1season002")
+            self.assertEqual(fetched[0].cid, "222")
+            self.assertEqual(fetched[0].duration, 780.0)
+            self.assertTrue(fetched[0].extra.get("is_charging"))
+
+    def test_process_batch_handles_av_shortlink_and_multipart_in_ugc_season(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, service_env(tmp)):
+            svc = VideoSeekService()
+            adapter = BilibiliAdapter(svc.settings, svc.client)
+            view_payload = {
+                "bvid": "BV1season002", "title": "第二集多P", "duration": 900, "cid": 222,
+                "owner": {"mid": 109187896, "name": "测试UP"},
+                "pages": [
+                    {"cid": 222, "part": "上篇", "duration": 600},
+                    {"cid": 223, "part": "下篇", "duration": 300},
+                ],
+                "ugc_season": {
+                    "id": 888, "title": "系列合集",
+                    "sections": [{"episodes": [
+                        {"bvid": "BV1season001", "cid": 111, "title": "第一集", "duration": 500},
+                        {"bvid": "BV1season002", "cid": 222, "title": "第二集多P", "duration": 900},
+                    ]}],
+                },
+            }
+
+            with patch("vs_core.pipeline.resolve", return_value=adapter), \
+                    patch.object(
+                        adapter, "_follow_short",
+                        side_effect=lambda u, t: "https://www.bilibili.com/video/BV1season002" if "b23.tv" in u else u,
+                    ), \
+                    patch.object(adapter, "_view", return_value=view_payload), \
+                    patch.object(adapter, "fetch_subtitle", side_effect=lambda v: ([Segment(0, 3, v.video_id)], "zh")):
+                av_res = svc.process_batch(["https://www.bilibili.com/video/av99999"], force=True)
+                short_res = svc.process_batch(["https://b23.tv/xyz123"], force=True)
+                p2_res = svc.process_batch(["https://www.bilibili.com/video/BV1season002?p=2"], force=True)
+                bad_p = svc.process_batch(["https://www.bilibili.com/video/BV1season002?p=5"], force=True)
+
+            self.assertEqual(av_res["processed"][0]["key"], "bilibili:BV1season002")
+            self.assertEqual(short_res["processed"][0]["key"], "bilibili:BV1season002")
+            self.assertEqual(p2_res["processed"][0]["key"], "bilibili:BV1season002_p2")
+            self.assertEqual(svc.store.get_video("bilibili:BV1season002_p2")["cid"], "223")
+            self.assertEqual(svc.store.get_video("bilibili:BV1season002_p2")["duration"], 300.0)
+            self.assertEqual(bad_p["processed"], [])
+            self.assertEqual(bad_p["errors"][0]["code"], "validation_error")
+
+    def test_process_url_force_only_reprocesses_target_member_in_ugc_season(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, service_env(tmp)):
+            svc = VideoSeekService()
+            adapter = BilibiliAdapter(svc.settings, svc.client)
+            view_payload = {
+                "bvid": "BV1season002", "title": "第二集", "duration": 1200, "cid": 222,
+                "owner": {"mid": 1, "name": "测试UP"},
+                "pages": [{"cid": 222, "part": "P1", "duration": 1200}],
+                "ugc_season": {
+                    "id": 888, "title": "系列合集",
+                    "sections": [{"episodes": [
+                        {"bvid": "BV1season001", "cid": 111, "title": "第一集", "duration": 500},
+                        {"bvid": "BV1season002", "cid": 222, "title": "第二集", "duration": 1200},
+                    ]}],
+                },
+            }
+            with patch("vs_core.pipeline.resolve", return_value=adapter), \
+                    patch.object(adapter, "_view", return_value=view_payload), \
+                    patch.object(adapter, "fetch_subtitle", side_effect=lambda v: ([Segment(0, 3, v.video_id)], "zh")):
+                res = svc.process_url("https://www.bilibili.com/video/BV1season002", force=True)
+            self.assertEqual(res["errors"], [])
+            self.assertEqual([item["key"] for item in res["processed"]], ["bilibili:BV1season002"])
+            # Total video duration (1200s) must not be overwritten by last cue end (3s)
+            self.assertEqual(svc.store.get_video("bilibili:BV1season002")["duration"], 1200.0)
+            # Re-saving with unknown duration=0 still preserves stored total duration
+            svc.store.save_transcript(
+                VideoRef("bilibili", "BV1season002", "https://www.bilibili.com/video/BV1season002", "第二集", duration=0.0),
+                [Segment(0, 3, "短字幕")], "platform", "zh",
+            )
+            self.assertEqual(svc.store.get_video("bilibili:BV1season002")["duration"], 1200.0)
 
 
 class ASRUpdateAndMultiAgentTests(unittest.TestCase):
@@ -371,7 +479,6 @@ class ASRUpdateAndMultiAgentTests(unittest.TestCase):
 
     def test_bilibili_cookies_file_charging_flag_and_preview_guard(self):
         import wave
-        from vs_core.errors import AuthRequired
 
         with tempfile.TemporaryDirectory() as tmp:
             cookies = Path(tmp) / "bili_cookies.txt"
@@ -400,11 +507,31 @@ class ASRUpdateAndMultiAgentTests(unittest.TestCase):
                     w.writeframes(b"\x00\x00" * 16000 * 10)  # 10s
                 ref = VideoRef("bilibili", "BV1charge0001", "https://www.bilibili.com/video/BV1charge0001",
                                "充电长视频", duration=1200.0)
-                with patch("vs_core.adapters.bilibili.download_audio", return_value=short_wav) as dl:
+                original_cookies = cookies.read_bytes()
+                used_copies = []
+
+                def rewrite_cookie_jar(*args, cookies_file, **kwargs):
+                    self.assertNotEqual(cookies_file, cookies)
+                    self.assertEqual(cookies_file.read_bytes(), original_cookies)
+                    used_copies.append(cookies_file)
+                    cookies_file.write_text("yt-dlp rewrote its cookie jar", encoding="utf-8")
+                    return short_wav
+
+                with patch("vs_core.adapters.bilibili.download_audio", side_effect=rewrite_cookie_jar):
                     with self.assertRaises(AuthRequired) as ctx:
                         adapter.fetch_audio(ref, short_wav)
                     self.assertEqual(ctx.exception.context.get("reason"), "preview_only")
-                    self.assertEqual(dl.call_args.kwargs["cookies_file"], cookies)
+
+                def failed_subtitle(*args, **kwargs):
+                    rewrite_cookie_jar(*args, **kwargs)
+                    raise SourceError("subtitle unavailable")
+
+                with patch("vs_core.adapters.bilibili.fetch_subtitle_files", side_effect=failed_subtitle):
+                    with self.assertRaises(SubtitleNotFound):
+                        adapter._fetch_subtitle_via_ytdlp(ref)
+                self.assertEqual(cookies.read_bytes(), original_cookies)
+                self.assertEqual(len(set(used_copies)), 2)
+                self.assertTrue(all(not path.exists() for path in used_copies))
 
                 # Charging flag surfaced in discover()
                 payload = {
@@ -423,6 +550,30 @@ class ASRUpdateAndMultiAgentTests(unittest.TestCase):
                         patch.object(adapter.client, "get_json", return_value=payload):
                     found = svc.discover("https://space.bilibili.com/12345/video", limit=5)
                 self.assertTrue(found["videos"][0]["is_charging"])
+
+    def test_bilibili_preview_guard_uses_duration_of_requested_part(self):
+        import wave
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, service_env(tmp)):
+            svc = VideoSeekService()
+            adapter = BilibiliAdapter(svc.settings, svc.client)
+            wav = Path(tmp) / "part.wav"
+            with wave.open(str(wav), "wb") as handle:
+                handle.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                handle.writeframes(b"\0\0" * 8000 * 20)
+            url = "https://www.bilibili.com/video/BV1aaaaaaaa1?p=2"
+            part = {"cid": 2, "part": "P2"}
+            payload = {"title": "合集", "duration": 1200, "pages": [{"cid": 1}, part]}
+            with patch.object(adapter, "_view", return_value=payload), \
+                    patch("vs_core.adapters.bilibili.download_audio", return_value=wav):
+                ref = adapter.parse(url).videos[0]
+                self.assertEqual(ref.duration, 0)
+                self.assertEqual(adapter.fetch_audio(ref, wav), wav)
+                part["duration"] = 600
+                ref = adapter.parse(url).videos[0]
+                self.assertEqual(ref.duration, 600)
+                with self.assertRaises(AuthRequired):
+                    adapter.fetch_audio(ref, wav)
 
 
 if __name__ == "__main__":

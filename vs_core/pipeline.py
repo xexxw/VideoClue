@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Callable
 
 from .adapters.media import capture_frame as _capture_frame, normalize_audio
-from .adapters.base import SourceAdapter
+from .adapters.base import ParsedSource, SourceAdapter
 from .adapters.router import resolve
 from .asr import ASREngine, select_engine
 from .asr_profiles import timing_for_engine
@@ -33,6 +33,37 @@ MEDIA_SUFFIXES = frozenset({
     ".mp3", ".mp4", ".ogg", ".opus", ".wav", ".webm", ".wma", ".wmv",
 })
 _ASR_LOCK = threading.RLock()
+_BILI_BVID_RE = re.compile(r"(BV[0-9A-Za-z]{10})", re.I)
+_BILI_PART_RE = re.compile(r"[?&]p=(\d+)")
+
+
+def _select_video_for_url(parsed: ParsedSource, url: str) -> VideoRef:
+    """Pick the video matching `url` when an adapter returns a full collection/season."""
+    if parsed.selected is not None:
+        return parsed.selected
+    videos = parsed.videos
+    if len(videos) <= 1:
+        return videos[0]
+    bvid_match = _BILI_BVID_RE.search(url)
+    part_match = _BILI_PART_RE.search(url)
+    target_part = int(part_match.group(1)) if part_match else None
+    if bvid_match:
+        target = bvid_match.group(1).lower()
+        exact_key = f"{target}_p{target_part}" if target_part else None
+        for video in videos:
+            vid_low = video.video_id.lower()
+            extra_bvid = str(video.extra.get("bvid") or "").lower()
+            if exact_key and vid_low == exact_key:
+                return video
+            if extra_bvid == target or vid_low == target or vid_low.split("_p", 1)[0] == target:
+                if target_part is None or video.page == target_part:
+                    return video
+        raise ValidationError("requested video not found in parsed collection", url=url[:200])
+    clean_url = url.strip().rstrip("/")
+    for video in videos:
+        if video.url.strip().rstrip("/") == clean_url:
+            return video
+    return videos[0]
 
 
 def _pid_alive(pid: int) -> bool:
@@ -368,7 +399,7 @@ class VideoSeekService:
                 parsed = adapter.parse(url)
                 if not parsed.videos:
                     raise VideoSeekError("no videos resolved from link", url=url[:200])
-                video = parsed.videos[0]
+                video = _select_video_for_url(parsed, url)
                 if collection_id:
                     video.collection_id = collection_id
                     video.collection_title = title
@@ -425,7 +456,14 @@ class VideoSeekService:
             raise VideoSeekError("no videos resolved from link", url=url[:200])
 
         collection_id = parsed.collection_id
-        if collection_id:
+        if force and parsed.selected is not None:
+            videos = [parsed.selected]
+            if collection_id:
+                self.store.register_collection(
+                    collection_id, adapter.name, parsed.collection_title, url, parsed.total or len(parsed.videos)
+                )
+                self.store.new_items(collection_id, [parsed.selected.key])
+        elif collection_id:
             self.store.register_collection(
                 collection_id, adapter.name, parsed.collection_title, url, parsed.total or len(videos)
             )
@@ -508,7 +546,7 @@ class VideoSeekService:
     ) -> tuple[list[Segment], str]:
         engine = engine or select_engine(self.settings, language)
         # Limit inference and scratch audio to one job per service process.
-        with _ASR_LOCK, tempfile.TemporaryDirectory(prefix="videoclue-", dir=self.settings.data_dir) as tmp:
+        with _ASR_LOCK, tempfile.TemporaryDirectory(prefix="videoclue-") as tmp:
             wav = prepare(Path(tmp) / "audio.wav")
             return engine.transcribe(wav, language), engine.name
 

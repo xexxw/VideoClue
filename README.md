@@ -128,6 +128,8 @@ python3 -m vs_core asr-profiles --check-updates                                 
 python3 -m vs_core doctor --check --require-video                                 # 完整环境与依赖自检
 ```
 
+需要登录才能读取 B 站字幕或下载音频时，在本机私有 `.env` 配置 `VS_BILI_COOKIES_FILE`，指向该账号导出的 Netscape 格式 B 站 Cookie 文件。也可以单独配置 `VS_BILI_SESSDATA`。充电或会员视频需要账号本身具有访问权限。遇到 `preview_only` 时，确认账号能播放完整视频，再更新 Cookie 文件并重试。请把 Cookie 文件放在项目目录外，避免提交或同步凭据。
+
 ---
 
 ## 文档与开发

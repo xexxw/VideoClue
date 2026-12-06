@@ -315,24 +315,58 @@ class CrispQwenASR(ASREngine):
         self.probe()
         settings = self.settings
         output = wav.with_name("crisp-transcript")
-        cmd = [
-            shutil.which(settings.crisp_bin) or settings.crisp_bin, "--backend", "qwen3",
-            "--gpu-backend", settings.crisp_gpu, "-m", settings.crisp_model,
-            "--model-quant", settings.crisp_quant, "--auto-download",
-            "--cache-dir", settings.crisp_cache, "-am", settings.crisp_aligner,
-            "--vad", "--chunk-seconds", "30", "--vad-max-speech-duration-s", "30",
-            "--strict-pipeline", "--require-word-timestamps", "--split-on-punct",
-            "-f", str(wav), "-l", language or "auto", "-t", str(settings.asr_threads),
-            "-osrt", "-of", str(output),
-        ]
-        try:
-            proc = subprocess.run(cmd, capture_output=True, encoding="utf-8",
-                                  errors="replace", timeout=settings.asr_timeout)
-        except subprocess.TimeoutExpired as exc:
-            raise ASRError("CrispASR timed out", seconds=settings.asr_timeout) from exc
-        except OSError as exc:
-            raise ASRError("CrispASR could not start", detail=str(exc)[:250]) from exc
         srt = output.with_suffix(".srt")
+
+        def build_cmd(strict: bool) -> list[str]:
+            cmd = [
+                shutil.which(settings.crisp_bin) or settings.crisp_bin, "--backend", "qwen3",
+                "--gpu-backend", settings.crisp_gpu, "-m", settings.crisp_model,
+                "--model-quant", settings.crisp_quant, "--auto-download",
+                "--cache-dir", settings.crisp_cache, "-am", settings.crisp_aligner,
+                "--vad", "--chunk-seconds", "30", "--vad-max-speech-duration-s", "30",
+            ]
+            if strict:
+                cmd.append("--strict-pipeline")
+            cmd.extend([
+                "--require-word-timestamps", "--split-on-punct",
+                "-f", str(wav), "-l", language or "auto", "-t", str(settings.asr_threads),
+                "-osrt", "-of", str(output),
+            ])
+            return cmd
+
+        def run_once(strict: bool) -> subprocess.CompletedProcess[str]:
+            srt.unlink(missing_ok=True)
+            try:
+                return subprocess.run(build_cmd(strict), capture_output=True, encoding="utf-8",
+                                      errors="replace", timeout=settings.asr_timeout)
+            except subprocess.TimeoutExpired as exc:
+                raise ASRError("CrispASR timed out", seconds=settings.asr_timeout) from exc
+            except OSError as exc:
+                raise ASRError("CrispASR could not start", detail=str(exc)[:250]) from exc
+
+        proc = run_once(strict=True)
+        if proc.returncode:
+            combined = (proc.stderr or "") + "\n" + (proc.stdout or "")
+            low = combined.lower()
+            is_missing_asset = any(
+                phrase in low for phrase in (
+                    "not found", "no such file", "cannot open", "failed to open",
+                    "failed to load", "download", "missing", "404", "502",
+                )
+            )
+            is_strict_align_failure = not is_missing_asset and any(
+                phrase in low for phrase in (
+                    "strict-pipeline", "strict pipeline", "alignment failed",
+                    "failed to align", "word timestamp", "timestamps required",
+                )
+            )
+            if is_strict_align_failure:
+                retry = run_once(strict=False)
+                if retry.returncode == 0 and srt.is_file():
+                    segments = parse_srt(srt.read_text(encoding="utf-8-sig"))
+                    if segments:
+                        return segments
+                proc = retry
         if proc.returncode:
             lines = (proc.stderr or proc.stdout).strip().splitlines()
             errors = [line for line in lines if any(word in line.lower()

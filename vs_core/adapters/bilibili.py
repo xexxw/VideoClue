@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import re
+import shutil
 import tempfile
 import time
 import urllib.parse
 import urllib.request
 import wave
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -133,14 +135,27 @@ class BilibiliAdapter(SourceAdapter):
         title = data.get("title", "")
         pages = data.get("pages") or []
         season = data.get("ugc_season") or {}
-        part = max(1, int(_PART.search(url).group(1))) if _PART.search(url) else 1
+        part_match = _PART.search(url)
+        part = max(1, int(part_match.group(1))) if part_match else 1
+        resolved_bvid = str(data.get("bvid") or (bvid_match.group(1) if bvid_match else f"av{avid_match.group(1)}"))
+        if part_match and part > max(1, len(pages)):
+            raise ValidationError(
+                f"requested part p={part} not found (video has {max(1, len(pages))} part(s))",
+                part=part, pages=max(1, len(pages)), bvid=resolved_bvid,
+            )
 
         # Collection link (?season_id=) or a video that belongs to a UGC season.
         season_match = _SEASON.search(url)
         if season_match and not season.get("sections"):
             return self._collection_from_api(season_match.group(1), data.get("owner", {}).get("mid", 0), title)
         if season.get("sections"):
-            return self._collection_from_season(season)
+            return self._collection_from_season(
+                season,
+                current_bvid="" if season_match else resolved_bvid,
+                current_data=data,
+                part=part if not season_match else 1,
+                explicit_part=bool(part_match) and not season_match,
+            )
 
         author = str((data.get("owner") or {}).get("name") or "")
         published_at = _fmt_epoch(data.get("pubdate"))
@@ -148,20 +163,22 @@ class BilibiliAdapter(SourceAdapter):
         is_charging = bool(data.get("is_upower_exclusive") or data.get("is_upower_preview")
                            or (data.get("rights") or {}).get("arc_pay"))
 
-        def ref(cid, page: int, page_title: str = "", bvid: str | None = None, duration: float = 0) -> VideoRef:
-            vid = bvid or (bvid_match.group(1) if bvid_match else f"av{avid_match.group(1)}")
+        def ref(cid, page: int, page_title: str = "", duration: float = 0) -> VideoRef:
+            vid = resolved_bvid
             key = f"{vid}_p{page}" if len(pages) > 1 else vid
             return VideoRef(
                 platform="bilibili", video_id=key, url=f"https://www.bilibili.com/video/{vid}?p={page}",
-                title=page_title or title, duration=float(duration or data.get("duration", 0)),
+                title=page_title or title, duration=float(duration or 0),
                 cid=str(cid), page=page, author=author, published_at=published_at,
                 description=description, extra={"bvid": vid, "is_charging": is_charging},
             )
 
         if len(pages) > 1:
-            selected = pages[min(part, len(pages)) - 1]
-            return ParsedSource([ref(selected.get("cid"), part, selected.get("part", ""), duration=selected.get("duration", 0))])
-        return ParsedSource([ref(data.get("cid"), 1)])
+            selected = pages[part - 1]
+            item = ref(selected.get("cid"), part, selected.get("part", ""), duration=selected.get("duration", 0))
+            return ParsedSource([item], selected=item)
+        item = ref(data.get("cid"), 1, duration=data.get("duration", 0))
+        return ParsedSource([item], selected=item)
 
     def discover(self, url: str, limit: int = 30) -> ParsedSource:
         url = self._follow_short(url, self.settings.http_timeout)
@@ -233,27 +250,92 @@ class BilibiliAdapter(SourceAdapter):
             total=total or len(videos),
         )
 
-    def _collection_from_season(self, season: dict) -> ParsedSource:
+    def _collection_from_season(
+        self, season: dict, current_bvid: str = "", current_data: dict | None = None,
+        part: int = 1, explicit_part: bool = False,
+    ) -> ParsedSource:
         videos: list[VideoRef] = []
         page = 0
+        target = current_bvid.lower()
+        selected: VideoRef | None = None
+        cur_author = str(((current_data or {}).get("owner") or {}).get("name") or "")
+        cur_pub = _fmt_epoch((current_data or {}).get("pubdate"))
+        cur_desc = str((current_data or {}).get("desc") or "")[:500]
+        cur_cid = str((current_data or {}).get("cid") or "")
+        cur_dur = float((current_data or {}).get("duration") or 0)
+        cur_pages = (current_data or {}).get("pages") or []
+        cur_charging = bool(
+            (current_data or {}).get("is_upower_exclusive")
+            or (current_data or {}).get("is_upower_preview")
+            or ((current_data or {}).get("rights") or {}).get("arc_pay")
+        )
         for section in season.get("sections") or []:
             for ep in section.get("episodes") or []:
                 bvid = ep.get("bvid") or ""
                 if not bvid:
                     continue
                 page += 1
-                videos.append(VideoRef(
+                arc = ep.get("arc") or {}
+                ep_dur = float(ep.get("duration") or arc.get("duration") or 0)
+                ep_cid = str(ep.get("cid") or arc.get("cid") or "")
+                ep_charging = bool(ep.get("is_upower_exclusive") or arc.get("is_upower_exclusive"))
+                author = cur_author
+                published_at = _fmt_epoch(arc.get("pubdate"))
+                description = str(arc.get("desc") or "")[:500]
+                is_target = bool(target and bvid.lower() == target)
+                if is_target:
+                    ep_dur = ep_dur or cur_dur
+                    ep_cid = ep_cid or cur_cid
+                    ep_charging = ep_charging or cur_charging
+                    published_at = published_at or cur_pub
+                    description = description or cur_desc
+                extra: dict = {"bvid": bvid}
+                if ep_charging:
+                    extra["is_charging"] = True
+                ref = VideoRef(
                     platform="bilibili", video_id=bvid,
                     url=f"https://www.bilibili.com/video/{bvid}",
-                    title=ep.get("title", ""), duration=float(ep.get("duration", 0) or 0),
-                    cid=str(ep.get("cid", "")), page=page,
+                    title=ep.get("title", ""), duration=ep_dur,
+                    cid=ep_cid, page=page,
                     collection_id=f"bili-season-{season.get('id')}",
                     collection_title=season.get("title", ""),
-                    extra={"bvid": bvid},
-                ))
+                    author=author, published_at=published_at, description=description,
+                    extra=extra,
+                )
+                videos.append(ref)
+                if is_target:
+                    selected = ref
+        if target and current_data:
+            if len(cur_pages) > 1 and (explicit_part or part > 1):
+                chosen = cur_pages[part - 1]
+                selected = VideoRef(
+                    platform="bilibili", video_id=f"{current_bvid}_p{part}",
+                    url=f"https://www.bilibili.com/video/{current_bvid}?p={part}",
+                    title=str(chosen.get("part") or current_data.get("title") or ""),
+                    duration=float(chosen.get("duration") or 0),
+                    cid=str(chosen.get("cid") or ""), page=part,
+                    collection_id=f"bili-season-{season.get('id')}",
+                    collection_title=season.get("title", ""),
+                    author=cur_author, published_at=cur_pub, description=cur_desc,
+                    extra={"bvid": current_bvid, **({"is_charging": True} if cur_charging else {})},
+                )
+            elif selected is None:
+                page += 1
+                selected = VideoRef(
+                    platform="bilibili", video_id=current_bvid,
+                    url=f"https://www.bilibili.com/video/{current_bvid}",
+                    title=str(current_data.get("title") or ""), duration=cur_dur,
+                    cid=cur_cid, page=page,
+                    collection_id=f"bili-season-{season.get('id')}",
+                    collection_title=season.get("title", ""),
+                    author=cur_author, published_at=cur_pub, description=cur_desc,
+                    extra={"bvid": current_bvid, **({"is_charging": True} if cur_charging else {})},
+                )
+                videos.append(selected)
         return ParsedSource(
             videos, collection_id=f"bili-season-{season.get('id')}",
             collection_title=season.get("title", ""), total=len(videos),
+            selected=selected,
         )
 
     def _collection_from_api(self, season_id: str, mid: int, fallback_title: str) -> ParsedSource:
@@ -297,7 +379,7 @@ class BilibiliAdapter(SourceAdapter):
     def fetch_subtitle(self, video: VideoRef) -> tuple[list[Segment], str]:
         if not self.settings.has_bili_auth:
             raise AuthRequired(
-                "Bilibili subtitles require SESSDATA; set VS_BILI_SESSDATA or use a local/ASR source",
+                "Bilibili subtitles require login; set VS_BILI_COOKIES_FILE or VS_BILI_SESSDATA",
                 platform="bilibili", reason="missing",
             )
         cid = video.cid or self._resolve_cid(video)
@@ -380,36 +462,43 @@ class BilibiliAdapter(SourceAdapter):
             raise SubtitleNotFound("unexpected subtitle payload", key=video.key) from exc
         return (segments, chosen.get("lan", "zh")) if segments else None
 
-    def _ytdlp_cookies(self) -> tuple[Path | None, bool]:
-        """Return (cookies_path, should_unlink). Prefer full VS_BILI_COOKIES_FILE over single SESSDATA."""
-        if self.settings.bili_cookies_file:
-            explicit = Path(self.settings.bili_cookies_file).expanduser()
-            if explicit.is_file():
-                return explicit, False
-        if not self.settings.bili_sessdata:
-            return None, False
-        fd, tmp = tempfile.mkstemp(prefix="vs-bili-", suffix=".txt")
-        tmp_path = Path(tmp)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(
-                "# Netscape HTTP Cookie File\n.bilibili.com\tTRUE\t/\tTRUE\t0\tSESSDATA\t"
-                + self.settings.bili_sessdata + "\n"
-            )
-        return tmp_path, True
+    @contextmanager
+    def _ytdlp_cookies(self) -> Iterator[Path | None]:
+        """Give yt-dlp a private copy because it writes back to its cookie file."""
+        explicit = (
+            Path(self.settings.bili_cookies_file).expanduser() if self.settings.bili_cookies_file else None
+        )
+        if explicit is None or not explicit.is_file():
+            explicit = None
+        if explicit is None and not self.settings.bili_sessdata:
+            yield None
+            return
+        with tempfile.TemporaryDirectory(prefix="vs-bili-") as tmp:
+            cookie_path = Path(tmp) / "cookies.txt"
+            try:
+                if explicit is not None:
+                    shutil.copyfile(explicit, cookie_path)
+                else:
+                    cookie_path.write_text(
+                        "# Netscape HTTP Cookie File\n.bilibili.com\tTRUE\t/\tTRUE\t0\tSESSDATA\t"
+                        + self.settings.bili_sessdata + "\n",
+                        encoding="utf-8",
+                    )
+            except OSError as exc:
+                raise AuthRequired("unable to prepare Bilibili cookies for yt-dlp",
+                                   platform="bilibili", reason="cookie_file") from exc
+            yield cookie_path
 
     def _fetch_subtitle_via_ytdlp(self, video: VideoRef) -> tuple[list[Segment], str]:
         """Fallback when the player API returns no track / an empty auth_key URL."""
         workdir = self.settings.data_dir / "cache" / "subs" / re.sub(r"[^A-Za-z0-9_-]", "_", video.video_id)
-        cookies_path, should_unlink = self._ytdlp_cookies()
         try:
-            files = fetch_subtitle_files(self.settings, video.url, workdir, "ai-zh,zh-CN,zh-Hans,zh",
-                                         cookies_file=cookies_path)
+            with self._ytdlp_cookies() as cookies_path:
+                files = fetch_subtitle_files(self.settings, video.url, workdir, "ai-zh,zh-CN,zh-Hans,zh",
+                                             cookies_file=cookies_path)
         except (SourceError, OSError) as exc:
             raise SubtitleNotFound("no subtitle via API or yt-dlp fallback",
                                    key=video.key, detail=str(exc)[:160]) from exc
-        finally:
-            if should_unlink and cookies_path:
-                cookies_path.unlink(missing_ok=True)
         for path in files:
             try:
                 segments = parse_auto(path.read_text(encoding="utf-8", errors="replace"))
@@ -464,19 +553,15 @@ class BilibiliAdapter(SourceAdapter):
             with wave.open(str(path), "rb") as handle:
                 rate = handle.getframerate()
                 return handle.getnframes() / float(rate) if rate else 0.0
-        except (OSError, wave.Error):
+        except (OSError, EOFError, wave.Error):
             return 0.0
 
     # ---- audio --------------------------------------------------------------
     def fetch_audio(self, video: VideoRef, dest: Path) -> Path:
         extra = ["--add-header", "Referer:https://www.bilibili.com/"]
-        cookies_path, should_unlink = self._ytdlp_cookies()
-        try:
+        with self._ytdlp_cookies() as cookies_path:
             wav = download_audio(self.settings, video.url, dest,
                                  extra_args=extra, cookies_file=cookies_path)
-        finally:
-            if should_unlink and cookies_path:
-                cookies_path.unlink(missing_ok=True)
         # Guard against silently ingesting a short preview clip for charging/VIP videos.
         if video.duration >= 180:
             actual = self._wav_duration(wav)

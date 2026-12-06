@@ -340,3 +340,126 @@ class ASRProfileTests(unittest.TestCase):
                 self.assertEqual(engine.transcribe(Path(tmp) / "中文.wav", "zh"), [
                     Segment(0.25, 2.0, "推理额度"),
                 ])
+
+    def test_crisp_retries_without_strict_pipeline_on_alignment_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = service_env(tmp) | {"VS_CRISP_GPU": "cuda", "VS_CRISP_BIN": "crispasr"}
+            with patch.dict(os.environ, env):
+                engine = CrispQwenASR(load_settings())
+            seen: list[bool] = []
+
+            def run(command, **kwargs):
+                strict = "--strict-pipeline" in command
+                seen.append(strict)
+                if strict:
+                    return subprocess.CompletedProcess(command, 1, "", "error: strict pipeline alignment failed")
+                target = Path(command[command.index("-of") + 1]).with_suffix(".srt")
+                target.write_text("1\n00:00:01,000 --> 00:00:03,000\n回退成功\n", encoding="utf-8")
+                return subprocess.CompletedProcess(command, 0, "", "")
+
+            with patch.object(engine, "probe"), patch("vs_core.asr.shutil.which", return_value="crispasr"), patch(
+                "vs_core.asr.subprocess.run", side_effect=run,
+            ):
+                segs = engine.transcribe(Path(tmp) / "long.wav", "zh")
+            self.assertEqual(seen, [True, False])
+            self.assertEqual(segs, [Segment(1.0, 3.0, "回退成功")])
+
+    def test_crisp_models_pre_download_uses_cn_mirror_and_resumes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "crispasr"
+            cache.mkdir()
+            env_file = Path(tmp) / ".env"
+            # Pre-seed a partial download for the first model to verify Range resume
+            first_file = setup_asr.CRISP_MODELS[0][0]
+            (cache / f"{first_file}.part").write_bytes(b"abc")
+            requests_seen: list[tuple[str, str | None]] = []
+
+            class FakeResp(io.BytesIO):
+                def __init__(self, data: bytes, status: int, headers: dict[str, str] | None = None) -> None:
+                    super().__init__(data)
+                    self.status = status
+                    self.headers = headers or {}
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    return False
+
+            def fake_open(req, timeout=120):
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                rng = req.get_header("Range") if hasattr(req, "get_header") else None
+                requests_seen.append((url, rng))
+                if rng == "bytes=3-":
+                    return FakeResp(b"def", 206, {"Content-Range": "bytes 3-5/6", "Content-Length": "3"})
+                return FakeResp(b"model-bytes", 200, {"Content-Length": "11"})
+
+            with patch.dict(os.environ, {}, clear=False), patch.object(setup_asr, "urlopen", side_effect=fake_open):
+                os.environ.pop("HF_ENDPOINT", None)
+                setup_asr.prepare_crisp_models(mirror="cn", cache_dir=cache, env_path=env_file)
+                # Second call reuses existing files without network calls
+                setup_asr.prepare_crisp_models(mirror="cn", cache_dir=cache, env_path=env_file)
+
+            self.assertEqual(len(requests_seen), 3)
+            self.assertTrue(all(url.startswith("https://hf-mirror.com/") for url, _ in requests_seen))
+            self.assertEqual(requests_seen[0][1], "bytes=3-")
+            self.assertEqual((cache / first_file).read_bytes(), b"abcdef")
+            for filename, _ in setup_asr.CRISP_MODELS:
+                self.assertTrue((cache / filename).is_file())
+            env_text = env_file.read_text(encoding="utf-8")
+            self.assertIn(f"VS_CRISP_ALIGNER={setup_asr.CRISP_ALIGNER_FILE}", env_text)
+            self.assertIn("HF_ENDPOINT=https://hf-mirror.com", env_text)
+
+    def test_download_resumable_rejects_range_mismatch_and_truncated_body(self):
+        class FakeResp(io.BytesIO):
+            def __init__(self, data: bytes, status: int, headers: dict[str, str] | None = None) -> None:
+                super().__init__(data)
+                self.status = status
+                self.headers = headers or {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest_a = Path(tmp) / "a.gguf"
+            (Path(tmp) / "a.gguf.part").write_bytes(b"abc")
+            with patch.object(
+                setup_asr, "urlopen",
+                return_value=FakeResp(b"abcdef", 206, {"Content-Range": "bytes 0-5/6", "Content-Length": "6"}),
+            ):
+                with self.assertRaises(OSError):
+                    setup_asr.download_resumable("https://hf-mirror.com/x/a.gguf", dest_a)
+            self.assertFalse(dest_a.exists())
+            self.assertFalse((Path(tmp) / "a.gguf.part").exists())
+
+            dest_b = Path(tmp) / "b.gguf"
+            with patch.object(
+                setup_asr, "urlopen",
+                return_value=FakeResp(b"abc", 200, {"Content-Length": "8"}),
+            ):
+                with self.assertRaises(OSError):
+                    setup_asr.download_resumable("https://hf-mirror.com/x/b.gguf", dest_b)
+            self.assertFalse(dest_b.exists())
+
+    def test_crisp_does_not_retry_when_aligner_model_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = service_env(tmp) | {"VS_CRISP_GPU": "cuda", "VS_CRISP_BIN": "crispasr"}
+            with patch.dict(os.environ, env):
+                engine = CrispQwenASR(load_settings())
+            calls: list[list[str]] = []
+
+            def run(command, **kwargs):
+                calls.append(command)
+                return subprocess.CompletedProcess(
+                    command, 1, "", "error: aligner model not found: qwen3-forced-aligner-0.6b-q8_0.gguf"
+                )
+
+            with patch.object(engine, "probe"), patch("vs_core.asr.shutil.which", return_value="crispasr"), patch(
+                "vs_core.asr.subprocess.run", side_effect=run,
+            ):
+                with self.assertRaises(ASRError):
+                    engine.transcribe(Path(tmp) / "sample.wav", "zh")
+            self.assertEqual(len(calls), 1)

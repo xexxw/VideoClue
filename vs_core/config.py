@@ -259,7 +259,7 @@ class Settings:
         if self.asr_engine == "openai" and not self.has_cloud_asr:
             warnings.append("cloud ASR not configured: set VS_ASR_BASE_URL / VS_ASR_API_KEY")
         if not self.has_bili_auth:
-            warnings.append("VS_BILI_SESSDATA not set: Bilibili official subtitles unavailable, will fall back")
+            warnings.append("Configure VS_BILI_COOKIES_FILE or VS_BILI_SESSDATA for Bilibili official subtitles")
         if not shutil.which(self.ytdlp_bin):
             warnings.append("yt-dlp not found: YouTube/playlist support disabled")
         if not shutil.which(self.ffmpeg_bin):
@@ -411,9 +411,8 @@ def probe_environment(settings: Settings, online: bool = False) -> dict:
             hints.append("LLM endpoint unreachable: check VS_LLM_BASE_URL and network")
 
     if not settings.has_bili_auth:
-        record("bili_login", False, "VS_BILI_SESSDATA not set")
-        hints.append("Bilibili official subtitles need SESSDATA (F12 -> Application -> Cookies); "
-                     "without it only ASR can work")
+        record("bili_login", False, "VS_BILI_COOKIES_FILE or VS_BILI_SESSDATA required")
+        hints.append("Configure a Netscape cookie file or a browser SESSDATA cookie for Bilibili subtitles")
     elif not online:
         record("bili_login", True, "configured; not probed (use --online)")
     else:
@@ -428,7 +427,7 @@ def probe_environment(settings: Settings, online: bool = False) -> dict:
             logged = bool((data.get("data") or {}).get("isLogin"))
             record("bili_login", logged, "isLogin=True" if logged else "SESSDATA expired or invalid")
             if not logged:
-                hints.append("refresh VS_BILI_SESSDATA from a logged-in browser")
+                hints.append("refresh VS_BILI_COOKIES_FILE or VS_BILI_SESSDATA from a logged-in browser")
         except (OSError, urllib.error.URLError, ValueError) as exc:
             record("bili_login", False, str(exc)[:140])
             hints.append("Bilibili nav probe failed: check network / cookie")
