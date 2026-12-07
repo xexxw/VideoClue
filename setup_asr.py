@@ -137,8 +137,8 @@ def prepare_runtime(
     )
     if subprocess.run([str(python), "-c", version_check]).returncode:
         raise ValueError(f"Move the incompatible runtime aside and rerun setup: {directory}")
-    specs = ["yt-dlp==2026.10.26"]
-    install_specs = ["yt-dlp[default]==2026.10.26", *extra_packages]
+    specs = ["yt-dlp"]
+    install_specs = ["yt-dlp[default]>=2025.1.1", *extra_packages]
     if package and version:
         specs.insert(0, f"{package}=={version}")
         install_specs.insert(0, f"{package}=={version}")
@@ -146,8 +146,14 @@ def prepare_runtime(
         install_specs.insert(0, package)
     installed_versions = (
         "from importlib.metadata import version; import sys; "
-        "packages = (argument.split('==') for argument in sys.argv[1:]); "
-        "sys.exit(any(version(name) != expected for name, expected in packages))"
+        "bad = False\n"
+        "for arg in sys.argv[1:]:\n"
+        "    if '==' in arg:\n"
+        "        name, expected = arg.split('==', 1)\n"
+        "        bad = bad or (version(name) != expected)\n"
+        "    else:\n"
+        "        version(arg)\n"
+        "sys.exit(1 if bad else 0)"
     )
     need_install = bool(extra_packages) or bool(package and not version)
     if not need_install:
