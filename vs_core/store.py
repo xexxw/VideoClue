@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -119,10 +120,25 @@ def _search_terms(query: str) -> list[str]:
     return unique[:16]
 
 
+_DB_LOCKS_GUARD = threading.Lock()
+_DB_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _db_lock(path: Path) -> threading.RLock:
+    key = str(path.resolve())
+    with _DB_LOCKS_GUARD:
+        lock = _DB_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _DB_LOCKS[key] = lock
+        return lock
+
+
 class Store:
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = _db_lock(self.db_path)
         self.fts_enabled = False
         self.fts_tokenizer = ""
         with self._connect() as conn:
@@ -182,20 +198,23 @@ class Store:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        # sqlite3's own `with conn` only manages the transaction, not the handle.
-        # Without an explicit close, Windows keeps the DB file locked.
-        conn = sqlite3.connect(self.db_path, timeout=15)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=15000")
-        conn.execute("PRAGMA foreign_keys=ON")
-        try:
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+        # Serialize open/commit/close per DB path within this process so Windows
+        # NTFS does not hit WAL/SHM DELETE_PENDING (SQLITE_READONLY) across threads.
+        with self._lock:
+            # sqlite3's own `with conn` only manages the transaction, not the handle.
+            # Without an explicit close, Windows keeps the DB file locked.
+            conn = sqlite3.connect(self.db_path, timeout=15)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=15000")
+            conn.execute("PRAGMA foreign_keys=ON")
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
     def reindex_fts(self) -> int:
         """Rebuild the FTS index from segments (repairs drift after schema/tool changes)."""

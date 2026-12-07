@@ -110,6 +110,13 @@ def download_file(url: str, dest: Path, mirror: str = "official", timeout: int =
     raise OSError(f"All download sources failed for {url}: {last_error}")
 
 
+def python_supported(profile: str, version: tuple[int, int] | None = None) -> bool:
+    ver = version or sys.version_info[:2]
+    if profile in {"apple-silicon", "windows-cpu"}:
+        return ver == (3, 12)
+    return ver >= (3, 10)
+
+
 def prepare_runtime(
     package: str | None,
     version: str | None,
@@ -117,13 +124,18 @@ def prepare_runtime(
     mirror: str = "official",
     extra_packages: tuple[str, ...] = (),
     env_dir: Path | None = None,
+    require_py312: bool = True,
 ) -> Path:
     directory = env_dir or (ROOT / ".venv-asr-qwen")
     python = directory / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     if not python.is_file():
         venv.EnvBuilder(with_pip=True).create(directory)
-    if subprocess.run([str(python), "-c",
-                       "import sys; sys.exit(sys.version_info[:2] != (3, 12))"]).returncode:
+    version_check = (
+        "import sys; sys.exit(sys.version_info[:2] != (3, 12))"
+        if require_py312
+        else "import sys; sys.exit(sys.version_info[:2] < (3, 10))"
+    )
+    if subprocess.run([str(python), "-c", version_check]).returncode:
         raise ValueError(f"Move the incompatible runtime aside and rerun setup: {directory}")
     specs = ["yt-dlp==2026.10.26"]
     install_specs = ["yt-dlp[default]==2026.10.26", *extra_packages]
@@ -415,6 +427,7 @@ def prepare_cuda_whisper(*, mirror: str = "official") -> Path:
         "faster-whisper", None, mirror=mirror,
         extra_packages=("nvidia-cublas-cu12", "nvidia-cuda-runtime-cu12"),
         env_dir=ROOT / ".venv-asr",
+        require_py312=False,
     )
     defaults = {
         "VS_ASR_ENGINE": "faster-whisper",
@@ -448,8 +461,9 @@ def main() -> int:
         supported = host == ("Darwin", "arm64")
     else:
         supported = host in {("Windows", "amd64"), ("Windows", "x86_64")}
-    if not supported or sys.version_info[:2] != (3, 12):
-        parser.error("Use native Python 3.12 on Apple Silicon or Windows x64 for the selected profile.")
+    if not supported or not python_supported(profile):
+        req = "Python 3.12" if profile in {"apple-silicon", "windows-cpu"} else "Python 3.10+"
+        parser.error(f"Use native {req} on Apple Silicon or Windows x64 for the selected profile.")
     os.chdir(ROOT)
     try:
         if not shutil.which(load_settings().ffmpeg_bin):
@@ -464,7 +478,7 @@ def main() -> int:
         elif profile == "windows-nvidia":
             if not hardware()["nvidia_gpus"]:
                 raise ValueError("NVIDIA GPU not visible to nvidia-smi; install/update NVIDIA driver first.")
-            prepare_runtime(None, None, mirror=mirror)
+            prepare_runtime(None, None, mirror=mirror, require_py312=False)
             prepare_crisp(mirror=mirror)
             prepare_crisp_models(mirror=mirror)
         else:

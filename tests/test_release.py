@@ -486,3 +486,11 @@ class ASRProfileTests(unittest.TestCase):
                 with self.assertRaises(ASRError):
                     engine.transcribe(Path(tmp) / "sample.wav", "zh")
             self.assertEqual(len(calls), 1)
+
+    def test_setup_asr_python_version_policy_allows_py313_for_windows_nvidia(self):
+        self.assertTrue(setup_asr.python_supported("windows-nvidia", (3, 13)))
+        self.assertTrue(setup_asr.python_supported("windows-cuda-whisper", (3, 13)))
+        self.assertFalse(setup_asr.python_supported("windows-nvidia", (3, 9)))
+        self.assertTrue(setup_asr.python_supported("windows-cpu", (3, 12)))
+        self.assertFalse(setup_asr.python_supported("windows-cpu", (3, 13)))
+        self.assertFalse(setup_asr.python_supported("apple-silicon", (3, 13)))
