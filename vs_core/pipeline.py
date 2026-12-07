@@ -39,8 +39,9 @@ _BILI_PART_RE = re.compile(r"[?&]p=(\d+)")
 
 def _select_video_for_url(parsed: ParsedSource, url: str) -> VideoRef:
     """Pick the video matching `url` when an adapter returns a full collection/season."""
-    if parsed.selected is not None:
-        return parsed.selected
+    selected = getattr(parsed, "selected", None)
+    if selected is not None:
+        return selected
     videos = parsed.videos
     if len(videos) <= 1:
         return videos[0]
@@ -456,13 +457,19 @@ class VideoSeekService:
             raise VideoSeekError("no videos resolved from link", url=url[:200])
 
         collection_id = parsed.collection_id
-        if force and parsed.selected is not None:
-            videos = [parsed.selected]
+        selected = getattr(parsed, "selected", None)
+        single_target = selected is not None and (
+            force
+            or bool(_BILI_PART_RE.search(url))
+            or selected.key not in {v.key for v in parsed.videos}
+        )
+        if single_target:
+            videos = [selected]
             if collection_id:
                 self.store.register_collection(
                     collection_id, adapter.name, parsed.collection_title, url, parsed.total or len(parsed.videos)
                 )
-                self.store.new_items(collection_id, [parsed.selected.key])
+                self.store.new_items(collection_id, [selected.key])
         elif collection_id:
             self.store.register_collection(
                 collection_id, adapter.name, parsed.collection_title, url, parsed.total or len(videos)

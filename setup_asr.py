@@ -32,9 +32,9 @@ CRISP_RELEASE_URL = (
 CRISP_SHA256 = "1ffe6eea9b1705f4585bd47fda83996a416e6918baac6f91bb2cd20350eb77a2"
 CRISP_ALIGNER_FILE = "qwen3-forced-aligner-0.6b-q8_0.gguf"
 CRISP_MODELS = (
-    ("qwen3-asr-1.7b-q8_0.gguf", "cstr/qwen3-asr-1.7b-GGUF"),
-    (CRISP_ALIGNER_FILE, "cstr/qwen3-forced-aligner-0.6b-GGUF"),
-    ("ggml-silero-v6.2.0.bin", "ggml-org/whisper-vad"),
+    ("qwen3-asr-1.7b-q8_0.gguf", "cstr/qwen3-asr-1.7b-GGUF", 2506723200, b"GGUF"),
+    (CRISP_ALIGNER_FILE, "cstr/qwen3-forced-aligner-0.6b-GGUF", 985594624, b"GGUF"),
+    ("ggml-silero-v6.2.0.bin", "ggml-org/whisper-vad", 885098, b"lmgg"),
 )
 CN_PIP_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple"
 CN_HF_ENDPOINT = "https://hf-mirror.com"
@@ -325,9 +325,16 @@ def download_resumable(url: str, dest: Path, timeout: int = 120) -> None:
                 raise OSError(
                     f"resume length mismatch for {dest.name}: Content-Length={expected_len}, Content-Range={raw_cr!r}"
                 )
+            if match.group(3) == "*":
+                part.unlink(missing_ok=True)
+                raise OSError(f"resume failed for {dest.name}: unknown total length in Content-Range={raw_cr!r}")
+            expected_total = int(match.group(3))
+            if range_end + 1 != expected_total:
+                part.unlink(missing_ok=True)
+                raise OSError(
+                    f"resume incomplete range for {dest.name}: Content-Range={raw_cr!r}"
+                )
             expected_len = range_span
-            if match.group(3) != "*":
-                expected_total = int(match.group(3))
             mode = "ab"
             base = offset
         elif status == 200:
@@ -362,6 +369,16 @@ def download_resumable(url: str, dest: Path, timeout: int = 120) -> None:
     part.replace(dest)
 
 
+def crisp_model_valid(path: Path, expected_size: int, magic: bytes) -> bool:
+    if not matches_size(path, expected_size):
+        return False
+    try:
+        with path.open("rb") as handle:
+            return handle.read(len(magic)) == magic
+    except OSError:
+        return False
+
+
 def prepare_crisp_models(
     *,
     mirror: str = "official",
@@ -371,12 +388,18 @@ def prepare_crisp_models(
     """Pre-download CrispASR GGUF + Silero VAD models (using hf-mirror when mirror='cn')."""
     target = cache_dir or (MODELS / "crispasr")
     target.mkdir(parents=True, exist_ok=True)
-    for filename, repo in CRISP_MODELS:
+    for filename, repo, expected_size, magic in CRISP_MODELS:
         dest = target / filename
-        if dest.is_file() and dest.stat().st_size > 0:
+        if crisp_model_valid(dest, expected_size, magic):
             print(f"Reusing {dest}", flush=True)
             continue
+        if dest.is_file():
+            print(f"Replacing invalid cached model {dest}", flush=True)
+            dest.unlink(missing_ok=True)
         download_resumable(hf_file_url(repo, filename, mirror), dest, timeout=120)
+        if not crisp_model_valid(dest, expected_size, magic):
+            dest.unlink(missing_ok=True)
+            raise ValueError(f"Unexpected model size or header in {dest}")
     defaults = {"VS_CRISP_ALIGNER": CRISP_ALIGNER_FILE}
     if mirror == "cn":
         defaults["HF_ENDPOINT"] = CN_HF_ENDPOINT

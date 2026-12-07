@@ -365,13 +365,20 @@ class ASRProfileTests(unittest.TestCase):
             self.assertEqual(segs, [Segment(1.0, 3.0, "回退成功")])
 
     def test_crisp_models_pre_download_uses_cn_mirror_and_resumes(self):
+        test_models = (
+            ("qwen3-asr-1.7b-q8_0.gguf", "cstr/qwen3-asr-1.7b-GGUF", 7, b"GGUF"),
+            (setup_asr.CRISP_ALIGNER_FILE, "cstr/qwen3-forced-aligner-0.6b-GGUF", 11, b"GGUF"),
+            ("ggml-silero-v6.2.0.bin", "ggml-org/whisper-vad", 11, b"lmgg"),
+        )
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp) / "crispasr"
             cache.mkdir()
             env_file = Path(tmp) / ".env"
             # Pre-seed a partial download for the first model to verify Range resume
-            first_file = setup_asr.CRISP_MODELS[0][0]
-            (cache / f"{first_file}.part").write_bytes(b"abc")
+            first_file = test_models[0][0]
+            (cache / f"{first_file}.part").write_bytes(b"GGU")
+            # Pre-seed a 1-byte corrupted placeholder for the second model: must be replaced, not reused
+            (cache / test_models[1][0]).write_bytes(b"x")
             requests_seen: list[tuple[str, str | None]] = []
 
             class FakeResp(io.BytesIO):
@@ -391,21 +398,26 @@ class ASRProfileTests(unittest.TestCase):
                 rng = req.get_header("Range") if hasattr(req, "get_header") else None
                 requests_seen.append((url, rng))
                 if rng == "bytes=3-":
-                    return FakeResp(b"def", 206, {"Content-Range": "bytes 3-5/6", "Content-Length": "3"})
-                return FakeResp(b"model-bytes", 200, {"Content-Length": "11"})
+                    return FakeResp(b"F123", 206, {"Content-Range": "bytes 3-6/7", "Content-Length": "4"})
+                if url.endswith(".bin"):
+                    return FakeResp(b"lmgg-vadbin", 200, {"Content-Length": "11"})
+                return FakeResp(b"GGUF-align!", 200, {"Content-Length": "11"})
 
-            with patch.dict(os.environ, {}, clear=False), patch.object(setup_asr, "urlopen", side_effect=fake_open):
+            with patch.dict(os.environ, {}, clear=False), \
+                    patch.object(setup_asr, "CRISP_MODELS", test_models), \
+                    patch.object(setup_asr, "urlopen", side_effect=fake_open):
                 os.environ.pop("HF_ENDPOINT", None)
                 setup_asr.prepare_crisp_models(mirror="cn", cache_dir=cache, env_path=env_file)
-                # Second call reuses existing files without network calls
+                # Second call reuses existing valid files without network calls
                 setup_asr.prepare_crisp_models(mirror="cn", cache_dir=cache, env_path=env_file)
 
             self.assertEqual(len(requests_seen), 3)
             self.assertTrue(all(url.startswith("https://hf-mirror.com/") for url, _ in requests_seen))
             self.assertEqual(requests_seen[0][1], "bytes=3-")
-            self.assertEqual((cache / first_file).read_bytes(), b"abcdef")
-            for filename, _ in setup_asr.CRISP_MODELS:
-                self.assertTrue((cache / filename).is_file())
+            self.assertEqual((cache / first_file).read_bytes(), b"GGUF123")
+            self.assertEqual((cache / test_models[1][0]).read_bytes(), b"GGUF-align!")
+            for filename, _, size, _ in test_models:
+                self.assertEqual((cache / filename).stat().st_size, size)
             env_text = env_file.read_text(encoding="utf-8")
             self.assertIn(f"VS_CRISP_ALIGNER={setup_asr.CRISP_ALIGNER_FILE}", env_text)
             self.assertIn("HF_ENDPOINT=https://hf-mirror.com", env_text)
@@ -443,6 +455,17 @@ class ASRProfileTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     setup_asr.download_resumable("https://hf-mirror.com/x/b.gguf", dest_b)
             self.assertFalse(dest_b.exists())
+
+            # Unknown total length '*' in 206 Content-Range must not promote .part to final file
+            dest_c = Path(tmp) / "c.gguf"
+            (Path(tmp) / "c.gguf.part").write_bytes(b"abc")
+            with patch.object(
+                setup_asr, "urlopen",
+                return_value=FakeResp(b"def", 206, {"Content-Range": "bytes 3-5/*", "Content-Length": "3"}),
+            ):
+                with self.assertRaises(OSError):
+                    setup_asr.download_resumable("https://hf-mirror.com/x/c.gguf", dest_c)
+            self.assertFalse(dest_c.exists())
 
     def test_crisp_does_not_retry_when_aligner_model_missing(self):
         with tempfile.TemporaryDirectory() as tmp:

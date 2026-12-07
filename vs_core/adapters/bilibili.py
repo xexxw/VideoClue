@@ -164,13 +164,13 @@ class BilibiliAdapter(SourceAdapter):
                            or (data.get("rights") or {}).get("arc_pay"))
 
         def ref(cid, page: int, page_title: str = "", duration: float = 0) -> VideoRef:
-            vid = resolved_bvid
+            vid = bvid_match.group(1) if bvid_match else f"av{avid_match.group(1)}"
             key = f"{vid}_p{page}" if len(pages) > 1 else vid
             return VideoRef(
                 platform="bilibili", video_id=key, url=f"https://www.bilibili.com/video/{vid}?p={page}",
                 title=page_title or title, duration=float(duration or 0),
                 cid=str(cid), page=page, author=author, published_at=published_at,
-                description=description, extra={"bvid": vid, "is_charging": is_charging},
+                description=description, extra={"bvid": resolved_bvid, "is_charging": is_charging},
             )
 
         if len(pages) > 1:

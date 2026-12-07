@@ -296,6 +296,50 @@ class DiscoveryAndBatchTests(unittest.TestCase):
             )
             self.assertEqual(svc.store.get_video("bilibili:BV1season002")["duration"], 1200.0)
 
+    def test_process_url_without_force_imports_requested_part_and_preserves_legacy_av_key(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, service_env(tmp)):
+            svc = VideoSeekService()
+            adapter = BilibiliAdapter(svc.settings, svc.client)
+            season_multipart = {
+                "bvid": "BV1season002", "title": "第二集多P", "duration": 900, "cid": 222,
+                "owner": {"mid": 1, "name": "测试UP"},
+                "pages": [
+                    {"cid": 222, "part": "上篇", "duration": 600},
+                    {"cid": 223, "part": "下篇", "duration": 300},
+                ],
+                "ugc_season": {
+                    "id": 888, "title": "系列合集",
+                    "sections": [{"episodes": [
+                        {"bvid": "BV1season001", "cid": 111, "title": "第一集", "duration": 500},
+                        {"bvid": "BV1season002", "cid": 222, "title": "第二集多P", "duration": 900},
+                    ]}],
+                },
+            }
+            with patch("vs_core.pipeline.resolve", return_value=adapter), \
+                    patch.object(adapter, "_view", return_value=season_multipart), \
+                    patch.object(adapter, "fetch_subtitle", side_effect=lambda v: ([Segment(0, 3, v.video_id)], "zh")):
+                res = svc.process_url("https://www.bilibili.com/video/BV1season002?p=2")
+            self.assertEqual(res["errors"], [])
+            self.assertEqual([item["key"] for item in res["processed"]], ["bilibili:BV1season002_p2"])
+            self.assertEqual([v["key"] for v in svc.videos()], ["bilibili:BV1season002_p2"])
+
+            # Legacy av key in DB must not duplicate into a second BV row
+            svc.store.save_transcript(
+                VideoRef("bilibili", "av99999", "https://www.bilibili.com/video/av99999?p=1", "旧视频", duration=100.0),
+                [Segment(0, 5, "旧字幕")], "platform", "zh",
+            )
+            av_view = {
+                "bvid": "BV1legacy001", "title": "旧视频", "duration": 100, "cid": 333,
+                "owner": {"mid": 1, "name": "测试UP"},
+                "pages": [{"cid": 333, "part": "P1", "duration": 100}],
+            }
+            with patch("vs_core.pipeline.resolve", return_value=adapter), \
+                    patch.object(adapter, "_view", return_value=av_view):
+                av_res = svc.process_url("https://www.bilibili.com/video/av99999")
+            self.assertEqual(av_res["processed"], [])
+            self.assertEqual(av_res["skipped"][0]["key"], "bilibili:av99999")
+            self.assertEqual(sorted(v["key"] for v in svc.videos()), ["bilibili:BV1season002_p2", "bilibili:av99999"])
+
 
 class ASRUpdateAndMultiAgentTests(unittest.TestCase):
     def test_baseline_freshness_and_upstream_update_check(self):
