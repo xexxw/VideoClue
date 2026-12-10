@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.3
+
+- **B站充电视频支持与防试看截断**：新增 `VS_BILI_COOKIES_FILE`（完整 Netscape Cookie 文件支持，传给 `yt-dlp` 时自动使用临时副本避免污染源文件）；`discover_videos` 透出 `is_charging` 标记；`BilibiliAdapter.fetch_audio` 增加试看音频时长截断拦截（`reason=preview_only`），精准按请求分 P 时长校验。
+- **B站合集（UGC Season）精确选片与防误扩季**：`ParsedSource` 新增 `selected` 目标视频字段，全面覆盖 BV、`av`、`b23.tv` 短链与多 P（`?p=N`）链接；`batch-import`、`process --force` 与带 `?p=N` 的单链接不再误抓合集第 1 集或误重跑整季；越界分 P 直接报 `validation_error`；兼容历史非合集 `bilibili:av{aid}` 库键。
+- **视频总时长保留**：`Store.save_transcript` 优先保留元数据总时长或库内已有时长，不再被片尾提前结束的末条字幕时间戳覆盖。
+- **CrispASR CUDA 稳定性与国内镜像预下载**：
+  - `CrispQwenASR.transcribe` 遇到 `--strict-pipeline` 单段强制对齐失败时自动宽松重试一次，遇到模型文件缺失则快速失败不空转；
+  - ASR 临时音频目录迁至系统临时目录（`tempfile`），不再在 `data/` 下残留或触发批量删目录阈值；
+  - `setup_asr.py windows-nvidia --mirror cn` 新增 3 个依赖模型（`qwen3-asr-1.7b-q8_0.gguf`、`qwen3-forced-aligner-0.6b-q8_0.gguf`、`ggml-silero-v6.2.0.bin`）的断点续传预下载，严格校验 `Content-Range`、`Content-Length`、精确文件字节数与魔数头，放开 Windows CUDA 档位的 Python 3.10+ 支持并放宽 `yt-dlp` 版本锁。
+- **Windows SQLite WAL 并发修复**：`Store._connect()` 按库路径加进程内 `RLock` 串行化连接生命周期并仅初始化一次 WAL，彻底消除 Windows NTFS 下多线程轮询触发的 `attempt to write a readonly database`。
+- 同步更新 DSH npm 壳包 `dsh-plugin-videoclue` 至 `0.1.3`。
+
 ## 0.1.2
 
 - 修复多进程共享 SQLite 时，其他进程查询 `get_job` 会将原进程仍在执行的 `PROCESSING` 任务误改写为 `FAILED` 的并发缺陷：任务表新增 `owner_pid`，跨进程查询先探测所属进程存活状态且保持只读不误写。
