@@ -8,13 +8,13 @@ class VideoSeekError(Exception):
     code = "internal_error"
     status = 500
 
-    def __init__(self, message: str, **context: Any) -> None:
+    def __init__(self, message: str, /, **context: Any) -> None:
         super().__init__(message)
         self.message = message
         self.context = context
 
     def as_dict(self) -> dict[str, Any]:
-        return {"code": self.code, "message": self.message, **self.context}
+        return {**self.context, "code": self.code, "message": self.message}
 
 
 class ConfigError(VideoSeekError):

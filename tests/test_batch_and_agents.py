@@ -340,6 +340,26 @@ class DiscoveryAndBatchTests(unittest.TestCase):
             self.assertEqual(av_res["skipped"][0]["key"], "bilibili:av99999")
             self.assertEqual(sorted(v["key"] for v in svc.videos()), ["bilibili:BV1season002_p2", "bilibili:av99999"])
 
+    def test_bilibili_nonzero_api_code_raises_typed_source_error(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, service_env(tmp)):
+            svc = VideoSeekService()
+            adapter = BilibiliAdapter(svc.settings, svc.client)
+            with patch.object(adapter, "_signed", side_effect=lambda p: p), \
+                    patch.object(adapter.client, "get_json", return_value={"code": -352, "message": "风控校验失败"}):
+                with self.assertRaises(SourceError) as space_ctx:
+                    adapter.discover("https://space.bilibili.com/109187896/video", limit=5)
+                err = space_ctx.exception.as_dict()
+                self.assertEqual(err["code"], "source_error")
+                self.assertEqual(err["upstream_code"], -352)
+                self.assertEqual(err["upstream_message"], "风控校验失败")
+                self.assertIn("VS_BILI_SESSDATA", err["message"])
+
+                with self.assertRaises(SourceError) as view_ctx:
+                    adapter.parse("https://www.bilibili.com/video/BV1uyCWzkEz5")
+                verr = view_ctx.exception.as_dict()
+                self.assertEqual(verr["code"], "source_error")
+                self.assertEqual(verr["upstream_code"], -352)
+
 
 class ASRUpdateAndMultiAgentTests(unittest.TestCase):
     def test_baseline_freshness_and_upstream_update_check(self):

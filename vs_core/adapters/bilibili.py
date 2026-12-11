@@ -121,7 +121,11 @@ class BilibiliAdapter(SourceAdapter):
     def _view(self, params: dict) -> dict:
         payload = self.client.get_json(f"{BASE}/x/web-interface/view", params=params, headers=self._headers())
         if payload.get("code") != 0 or not payload.get("data"):
-            raise SourceError("bilibili view API error", code=payload.get("code"), message=payload.get("message"))
+            raise SourceError(
+                "bilibili view API error",
+                upstream_code=payload.get("code"),
+                upstream_message=payload.get("message"),
+            )
         return payload["data"]
 
     def parse(self, url: str) -> ParsedSource:
@@ -206,7 +210,7 @@ class BilibiliAdapter(SourceAdapter):
                 hint = " (try setting VS_BILI_SESSDATA if rate-limited)" if code in (-352, -403, -799) else ""
                 raise SourceError(
                     f"bilibili space search failed{hint}",
-                    code=code, message=payload.get("message"), mid=mid,
+                    upstream_code=code, upstream_message=payload.get("message"), mid=mid,
                 )
             data = payload.get("data") or {}
             vlist = ((data.get("list") or {}).get("vlist")) or []
