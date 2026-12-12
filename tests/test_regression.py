@@ -542,7 +542,9 @@ class BilibiliAuthReasonTests(unittest.TestCase):
                         cid="1", extra={"bvid": "BV1"})
 
     def test_missing_reason(self):
-        with patch.dict(os.environ, {"VS_BILI_SESSDATA": ""}):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ, {"VS_DATA_DIR": tmp, "VS_BILI_SESSDATA": "", "VS_BILI_COOKIES_FILE": ""},
+        ):
             s = load_settings()
             adapter = BilibiliAdapter(s, HttpClient(s))
             with self.assertRaises(AuthRequired) as cm:

@@ -135,6 +135,10 @@ def build_parser() -> argparse.ArgumentParser:
     bili_login = sub.add_parser("bili-login", help="sign in to Bilibili via official QR code (auto-saves cookies)")
     bili_login.add_argument("--timeout", type=int, default=180, help="max seconds to wait for scan (default: 180)")
     bili_login.add_argument("--qr-file", default=None, help="optional path to write QR code PNG")
+    bili_login.add_argument("--generate-only", action="store_true",
+                            help="generate QR code and print JSON immediately without blocking")
+    bili_login.add_argument("--poll", default=None, metavar="QRCODE_KEY",
+                            help="poll an existing qrcode_key (non-blocking or up to --timeout <= 30s)")
     sub.add_parser("mcp", help="run the stdio MCP server")
     return parser
 
@@ -157,8 +161,15 @@ def dispatch(args) -> None:
         from .bili_auth import poll_qr_login, start_qr_login
 
         settings = load_settings()
+        if args.poll:
+            res = poll_qr_login(settings, args.poll, wait_seconds=min(30, max(0, int(args.timeout))))
+            out(res)
+            return 0 if res.get("status") == "confirmed" else 1
         qr_path = Path(args.qr_file).expanduser().resolve() if args.qr_file else None
         started = start_qr_login(settings, qr_image_path=qr_path)
+        if args.generate_only:
+            out(started)
+            return 0
         print(started["qr_ascii"], file=sys.stderr)
         print(f"QR image: {started['qr_image']}", file=sys.stderr)
         print("请用手机 B站 App 扫码并确认登录...", file=sys.stderr, flush=True)

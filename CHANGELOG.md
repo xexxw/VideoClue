@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.4
+
+- **零依赖 B站官方扫码登录 + 热加载生效**：
+  - 新增纯标准库 `vs_core/bili_auth.py`（内置 ISO/IEC 18004 二维码编码、PNG 生成与终端半块字符渲染），对接 B站官方 `passport-login/web/qrcode/generate` + `poll`，扫码确认后自动以 `0600` 权限写入 `data/bili_cookies.txt` 并清理临时二维码图片，绝不输出凭证原文；
+  - `Settings` 自动发现并热加载 `data/bili_cookies.txt`，扫码后立即生效，无需重启 WorkBuddy 或其他 MCP 连接器；
+  - 新增 CLI `videoclue bili-login`（支持 `--generate-only` / `--poll <key>` 非阻塞模式）与 MCP 工具 `start_bili_login` / `poll_bili_login`（共 23 个工具），并在 `skills/videoclue/SKILL.md` 补充防 180 秒超时的立即展示引导。
+- **修复 B站非 0 错误码构造 `SourceError` 撞参缺陷**：`VideoSeekError.__init__` 改为 positional-only `message`，`as_dict()` 防止 `context` 覆盖标准 `code`/`message`；`BilibiliAdapter` 改传 `upstream_code`/`upstream_message`，遇到 `-352` 风控时如实返回 `source_error` 与配置引导，不再抛出 `TypeError`。
+- 同步更新 DSH npm 壳包 `dsh-plugin-videoclue` 至 `0.1.4`。
+
 ## 0.1.3
 
 - **B站充电视频支持与防试看截断**：新增 `VS_BILI_COOKIES_FILE`（完整 Netscape Cookie 文件支持，传给 `yt-dlp` 时自动使用临时副本避免污染源文件）；`discover_videos` 透出 `is_charging` 标记；`BilibiliAdapter.fetch_audio` 增加试看音频时长截断拦截（`reason=preview_only`），精准按请求分 P 时长校验。
