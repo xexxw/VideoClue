@@ -8,6 +8,7 @@ from pathlib import Path
 
 from . import __version__
 from .asr_profiles import baseline_freshness, check_upstream_updates, profile_report
+from .bili_auth import poll_qr_login, start_qr_login
 from .errors import NotFound, VideoSeekError
 from .pipeline import VideoSeekService
 
@@ -163,6 +164,14 @@ TOOLS.extend([
     _tool("check_asr_updates", "Lightweight check against GitHub Releases for tracked ASR runtimes/models "
           "to detect newer releases compared to shipped presets.",
           {}, []),
+    _tool("start_bili_login", "Start official Bilibili QR-code login. Returns a QR PNG image path and ASCII QR "
+          "for the user to scan with the Bilibili mobile app, then call poll_bili_login to save cookies (hot-reloads immediately).",
+          {}, []),
+    _tool("poll_bili_login", "Poll Bilibili QR login status by qrcode_key. When confirmed, saves Netscape cookies "
+          "to data/bili_cookies.txt (0600) so subsequent Bilibili calls immediately have full auth.",
+          {"qrcode_key": _STRING,
+           "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 30, "default": 5}},
+          ["qrcode_key"]),
 ])
 
 
@@ -214,6 +223,14 @@ def _call(name: str, args: dict, service: VideoSeekService):
         return service.delete_video(args["key"])
     if name == "check_asr_updates":
         return check_upstream_updates()
+    if name == "start_bili_login":
+        return start_qr_login(service.settings)
+    if name == "poll_bili_login":
+        return poll_qr_login(
+            service.settings,
+            str(args["qrcode_key"]),
+            wait_seconds=int(args.get("wait_seconds", 5)),
+        )
     if name == "start_transcribe":
         path = args["path"]
         return {"job_id": service.start_job(path, lambda: service.import_media(

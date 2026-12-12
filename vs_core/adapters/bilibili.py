@@ -207,7 +207,10 @@ class BilibiliAdapter(SourceAdapter):
             )
             code = payload.get("code")
             if code != 0:
-                hint = " (try setting VS_BILI_SESSDATA if rate-limited)" if code in (-352, -403, -799) else ""
+                hint = (
+                    " (run `bili-login` / MCP `start_bili_login` or set VS_BILI_SESSDATA)"
+                    if code in (-352, -403, -799) else ""
+                )
                 raise SourceError(
                     f"bilibili space search failed{hint}",
                     upstream_code=code, upstream_message=payload.get("message"), mid=mid,
@@ -383,7 +386,8 @@ class BilibiliAdapter(SourceAdapter):
     def fetch_subtitle(self, video: VideoRef) -> tuple[list[Segment], str]:
         if not self.settings.has_bili_auth:
             raise AuthRequired(
-                "Bilibili subtitles require login; set VS_BILI_COOKIES_FILE or VS_BILI_SESSDATA",
+                "Bilibili subtitles require login; run `bili-login` (MCP `start_bili_login`) "
+                "or set VS_BILI_COOKIES_FILE / VS_BILI_SESSDATA",
                 platform="bilibili", reason="missing",
             )
         cid = video.cid or self._resolve_cid(video)
@@ -469,9 +473,7 @@ class BilibiliAdapter(SourceAdapter):
     @contextmanager
     def _ytdlp_cookies(self) -> Iterator[Path | None]:
         """Give yt-dlp a private copy because it writes back to its cookie file."""
-        explicit = (
-            Path(self.settings.bili_cookies_file).expanduser() if self.settings.bili_cookies_file else None
-        )
+        explicit = self.settings.effective_bili_cookies_file()
         if explicit is None or not explicit.is_file():
             explicit = None
         if explicit is None and not self.settings.bili_sessdata:

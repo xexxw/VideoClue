@@ -360,6 +360,75 @@ class DiscoveryAndBatchTests(unittest.TestCase):
                 self.assertEqual(verr["code"], "source_error")
                 self.assertEqual(verr["upstream_code"], -352)
 
+    def test_bili_qr_login_saves_cookies_and_hot_reloads_auth(self):
+        from vs_core.bili_auth import poll_qr_login, start_qr_login
+        from vs_core.mcp_server import visible_tools
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, service_env(tmp)):
+            svc = VideoSeekService()
+            self.assertFalse(svc.settings.has_bili_auth)
+            tool_names = {t["name"] for t in visible_tools(svc)}
+            self.assertIn("start_bili_login", tool_names)
+            self.assertIn("poll_bili_login", tool_names)
+
+            gen_payload = json.dumps({
+                "code": 0,
+                "data": {
+                    "url": "https://passport.bilibili.com/h5-app/passport/login/scan?navhide=1&qrcode_key=abc123def456",
+                    "qrcode_key": "abc123def456",
+                },
+            }).encode("utf-8")
+
+            class FakeResp(io.BytesIO):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    return False
+
+            with patch("vs_core.bili_auth.urllib.request.urlopen", return_value=FakeResp(gen_payload)):
+                started = start_qr_login(svc.settings)
+            self.assertEqual(started["qrcode_key"], "abc123def456")
+            qr_img = Path(started["qr_image"])
+            self.assertTrue(qr_img.is_file())
+            self.assertTrue(qr_img.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertIn("█", started["qr_ascii"])
+
+            poll_responses = [
+                {"code": 0, "data": {"code": 86101, "message": "未扫码"}},
+                {"code": 0, "data": {"code": 86090, "message": "已扫码"}},
+                {"code": 0, "data": {
+                    "code": 0,
+                    "url": "https://passport.biligame.com/x/passport-login/web/crossDomain"
+                           "?DedeUserID=888999&SESSDATA=secret_sess_val&bili_jct=csrf_val&Expires=1893456000",
+                }},
+            ]
+
+            class FakeOpener:
+                def open(self, req, timeout=15):
+                    return FakeResp(json.dumps(poll_responses.pop(0)).encode("utf-8"))
+
+            with patch("vs_core.bili_auth.urllib.request.build_opener", return_value=FakeOpener()):
+                r1 = poll_qr_login(svc.settings, "abc123def456", wait_seconds=0)
+                r2 = poll_qr_login(svc.settings, "abc123def456", wait_seconds=0)
+                r3 = poll_qr_login(svc.settings, "abc123def456", wait_seconds=0)
+
+            self.assertEqual(r1["status"], "waiting")
+            self.assertEqual(r2["status"], "scanned")
+            self.assertEqual(r3["status"], "confirmed")
+            self.assertTrue(r3["authenticated"])
+            self.assertEqual(r3["uid"], "888999")
+            # Raw credential must never appear in tool output
+            self.assertNotIn("secret_sess_val", json.dumps(r3))
+            # Temporary QR PNG removed on completion
+            self.assertFalse(qr_img.exists())
+            # Hot-reloaded immediately on the existing VideoSeekService instance
+            self.assertTrue(svc.settings.has_bili_auth)
+            hdr = svc.settings.bili_cookie_header()
+            self.assertIn("SESSDATA=secret_sess_val", hdr)
+            self.assertIn("bili_jct=csrf_val", hdr)
+            self.assertIn("DedeUserID=888999", hdr)
+
 
 class ASRUpdateAndMultiAgentTests(unittest.TestCase):
     def test_baseline_freshness_and_upstream_update_check(self):

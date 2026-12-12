@@ -132,6 +132,9 @@ def build_parser() -> argparse.ArgumentParser:
     frame.add_argument("--out", default=None)
 
     sub.add_parser("collections", help="list collections")
+    bili_login = sub.add_parser("bili-login", help="sign in to Bilibili via official QR code (auto-saves cookies)")
+    bili_login.add_argument("--timeout", type=int, default=180, help="max seconds to wait for scan (default: 180)")
+    bili_login.add_argument("--qr-file", default=None, help="optional path to write QR code PNG")
     sub.add_parser("mcp", help="run the stdio MCP server")
     return parser
 
@@ -149,6 +152,33 @@ def dispatch(args) -> None:
             report["upstream_updates"] = check_upstream_updates()
         out(report)
         return
+    if args.cmd == "bili-login":
+        import time
+        from .bili_auth import poll_qr_login, start_qr_login
+
+        settings = load_settings()
+        qr_path = Path(args.qr_file).expanduser().resolve() if args.qr_file else None
+        started = start_qr_login(settings, qr_image_path=qr_path)
+        print(started["qr_ascii"], file=sys.stderr)
+        print(f"QR image: {started['qr_image']}", file=sys.stderr)
+        print("请用手机 B站 App 扫码并确认登录...", file=sys.stderr, flush=True)
+        deadline = time.monotonic() + max(10, int(args.timeout))
+        last_status = ""
+        while True:
+            remaining = int(max(0, deadline - time.monotonic()))
+            res = poll_qr_login(settings, started["qrcode_key"], wait_seconds=min(4, remaining))
+            if res["status"] == "confirmed":
+                out(res)
+                return 0
+            if res["status"] == "expired":
+                out(res)
+                return 1
+            if res["status"] != last_status:
+                print(res["message"], file=sys.stderr, flush=True)
+                last_status = res["status"]
+            if time.monotonic() >= deadline:
+                out({"status": "timeout", "authenticated": False, "message": "等待扫码超时，请重试 bili-login。"})
+                return 1
     if args.cmd == "doctor":
         settings = load_settings()
         result = {"capabilities": settings.capabilities(), "warnings": settings.validate(),

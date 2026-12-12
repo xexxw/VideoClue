@@ -8,6 +8,7 @@ description: 用声迹连接器导入 B站/YouTube/通用视频、UP主/频道�
 用户提出视频转写、UP主/频道批量筛选转写、字幕检索、带出处的总结或问答时，优先使用已连接的 `videoclue` 工具。
 
 1. 第一次调用时用 `get_status` 检查。处理本地音视频或验证平台视频导入前，核对 `ffmpeg`、`asr_engine_available` 和 `asr_engine_reason`；平台链接另检查 `yt_dlp`。若返回的 `asr_freshness.review_due` 为 `true`，可简短提示用户当前 ASR 基线已超 30 天未复核，询问是否检查更新。缺少 ASR 时，已获部署授权且可执行终端命令的 Agent 应按 README 先准备本机档，重启连接器复查。
+   - **B站登录态自动引导**：处理 B站链接或 UP 主空间时，若 `capabilities.bilibili_subtitle_auth` 为 `false`，或遇到 `-352` 风控 / `auth_required` / `preview_only`（充电试看截断），优先调用 `start_bili_login` 生成登录二维码图片（`qr_image`）与文本二维码展示给用户用手机 B站扫码，随后调用 `poll_bili_login` 自动保存 `data/bili_cookies.txt`（立即热生效、无需重启连接器），不要盲目回退下载预览音频。
 2. 本地字幕使用 `import_local_file`。本地音视频使用 `start_transcribe`，默认自动识别语言，用户指定语言时传 `language`。单条 B站/YouTube 或合集使用 `start_import_video`，优先采用平台字幕，缺字幕时再转写音频。文件用已确认的绝对路径。
 3. **UP 主 / 频道批量条件转写（两阶段协同）**：当用户要求按非标条件筛选某 UP 主、YouTube 频道或长播放列表的视频（如“近半年讲宏观、超过 15 分钟、排除直播切片”）时：
    - 第一步：先调用 `discover_videos` 拉取候选视频元数据（不下载不转写），可配合 `limit`、`since`、`min_duration`、`max_duration` 做粗筛。

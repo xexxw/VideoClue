@@ -147,36 +147,44 @@ class Settings:
         return bool(self.llm_base_url and self.llm_api_key and self.llm_model)
 
     @property
-    def has_bili_auth(self) -> bool:
-        if self.bili_sessdata:
-            return True
+    def default_bili_cookies_path(self) -> Path:
+        return self.data_dir / "bili_cookies.txt"
+
+    def effective_bili_cookies_file(self) -> Path | None:
+        """Return explicit VS_BILI_COOKIES_FILE if present, else auto-discovered data/bili_cookies.txt."""
         if self.bili_cookies_file:
-            return Path(self.bili_cookies_file).expanduser().is_file()
-        return False
+            explicit = Path(self.bili_cookies_file).expanduser()
+            if explicit.is_file():
+                return explicit
+        default = self.default_bili_cookies_path
+        return default if default.is_file() else None
+
+    @property
+    def has_bili_auth(self) -> bool:
+        return bool(self.bili_sessdata) or self.effective_bili_cookies_file() is not None
 
     def bili_cookie_header(self) -> str:
-        """Build a Bilibili Cookie header from VS_BILI_COOKIES_FILE (full cookies) or VS_BILI_SESSDATA."""
+        """Build a Bilibili Cookie header from VS_BILI_COOKIES_FILE / data/bili_cookies.txt or VS_BILI_SESSDATA."""
         pairs: dict[str, str] = {}
-        if self.bili_cookies_file:
-            cookie_path = Path(self.bili_cookies_file).expanduser()
-            if cookie_path.is_file():
-                try:
-                    for raw in cookie_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-                        line = raw.strip()
-                        if not line or (line.startswith("#") and not line.startswith("#HttpOnly_")):
-                            continue
-                        if line.startswith("#HttpOnly_"):
-                            line = line[len("#HttpOnly_"):]
-                        parts = line.split("\t")
-                        if len(parts) < 7:
-                            continue
-                        domain = parts[0].lstrip(".").lower()
-                        if domain == "bilibili.com" or domain.endswith(".bilibili.com"):
-                            name, val = parts[5].strip(), parts[6].strip()
-                            if name and val:
-                                pairs[name] = val
-                except OSError:
-                    pass
+        cookie_path = self.effective_bili_cookies_file()
+        if cookie_path is not None:
+            try:
+                for raw in cookie_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                    line = raw.strip()
+                    if not line or (line.startswith("#") and not line.startswith("#HttpOnly_")):
+                        continue
+                    if line.startswith("#HttpOnly_"):
+                        line = line[len("#HttpOnly_"):]
+                    parts = line.split("\t")
+                    if len(parts) < 7:
+                        continue
+                    domain = parts[0].lstrip(".").lower()
+                    if domain == "bilibili.com" or domain.endswith(".bilibili.com"):
+                        name, val = parts[5].strip(), parts[6].strip()
+                        if name and val:
+                            pairs[name] = val
+            except OSError:
+                pass
         if self.bili_sessdata and "SESSDATA" not in pairs:
             pairs["SESSDATA"] = self.bili_sessdata
         return "; ".join(f"{k}={v}" for k, v in pairs.items())
