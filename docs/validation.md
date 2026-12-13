@@ -1,5 +1,17 @@
 # 验证记录
 
+## 0.1.5 · 2026-12-14（macOS M4 + Windows 11 真机验收）
+
+- **macOS Apple M4（Python 3.14 / 3.12 + `qwen-mlx`）**：
+  - 全量回归 144 项通过（含短媒体覆盖保护矩阵、同页多媒体隔离、平台字幕与本地 ASR 取消、5 个 JS 文件语法与扩展 `popup.js + background.js` 生命周期测试）。
+  - 独立 Chromium 加载真实 `extensions/videoclue-clipper` 扩展，通过「发起配对 → 关闭弹窗 → Web UI 批准 → 重开自动领 Token → 手动选片 → 后台快速导入 → `qwen-mlx` 本地转写 → FTS5 全文检索」。
+  - 实测 AAC `.m4a` 同页 9s/3s 双媒体独立入库与重复命中缓存，以及 11.15s 完整稿拒绝 9s 截断文件无 `force` 覆盖。
+- **Windows 11（RTX 4070 SUPER · Python 3.13 + `qwen-crisp` CUDA + WorkBuddy）**：
+  - 全量回归 144 项通过 / 1 项跳过（仅跳过 macOS MLX 运行时），Node 扩展生命周期测试通过。
+  - `workbuddy_setup.py --update` 同步最新精简 Skill 并重连 MCP，确认 26 个工具与 `start_transcribe` 新参数生效（生产库 214 视频 / 69,838 段字幕）。
+  - 实测 `browser_audio` 10s 片段（`clip_start=300` / `expected_duration=600`）经 `qwen-crisp` 转写并正确叠加时间戳偏移；实测 Web UI 6 位配对码审批与撤销全流程。
+  - 实测登录态小红书真实详情页直链转写通过（156 秒、16 段对齐字幕、覆盖率 98.4%）；抖音详情页无独立 Cookie 时按设计降级返回 `next_action=browser_import`。
+
 ## 0.1.5 开发版 · 2026-12-13
 
 - macOS 使用 Windows 数据库临时副本做迁移，迁移前后 SQLite quick_check 均通过。184 条视频、65,117 段字幕、等量 FTS 记录和 118 条任务数量一致。

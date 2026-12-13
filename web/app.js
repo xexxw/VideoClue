@@ -325,6 +325,8 @@ document.querySelectorAll('.tab').forEach((tab) => tab.addEventListener('click',
   setInterval(pollPairingRequests, 4000);
 })();
 
+let lastPairingRenderKey = '';
+
 async function pollPairingRequests() {
   const bar = $('pairingBar');
   if (!bar) return;
@@ -337,17 +339,23 @@ async function pollPairingRequests() {
     if (revokeBtn) revokeBtn.classList.toggle('hidden', pairedCount <= 0);
     const pending = info.pending || [];
     if (!pending.length) {
-      bar.classList.add('hidden');
-      bar.innerHTML = '';
+      if (lastPairingRenderKey !== '') {
+        lastPairingRenderKey = '';
+        bar.classList.add('hidden');
+        bar.innerHTML = '';
+      }
       return;
     }
     const req = pending[0];
+    const renderKey = `${req.code}|${req.client_name}|${pairedCount}`;
+    if (renderKey === lastPairingRenderKey) return;
+    lastPairingRenderKey = renderKey;
     bar.classList.remove('hidden');
     bar.innerHTML = `
       <span>浏览器扩展「${esc(req.client_name)}」请求配对，核对配对码：</span>
       <code>${esc(req.code)}</code>
       <button class="primary small" id="approvePairBtn">批准配对</button>
-      ${info.paired_clients ? `<button class="ghost small" id="revokeAllPairsBtn">撤销全部已配对 (${info.paired_clients})</button>` : ''}
+      ${pairedCount ? `<button class="ghost small" id="revokeAllPairsBtn">撤销全部已配对 (${pairedCount})</button>` : ''}
     `;
     $('approvePairBtn')?.addEventListener('click', async () => {
       try {

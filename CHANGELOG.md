@@ -1,10 +1,17 @@
 # Changelog
 
-## 0.1.5（dev 验证中）
+## 0.1.5
 
-- 修复后台全失败状态和普通 BV 链接处理范围。批量导入可跳过已入库的标准 B 站链接。
-- 新增转写覆盖提示、残缺覆盖保护、按时间取字幕、搜索上下文和多视频 Markdown 导出。
-- 分离扫码会话的临时图片，保护外部 Cookie 文件。核心依赖不变。
+- **分享文案解析与跨平台统一入库**：
+  - 新增 `vs_core/adapters/share.py`，支持从手机分享文案提取单条链接、受控 3 跳短链展开、抖音/小红书/B站/YouTube 规范视频身份识别及敏感令牌（`xsec_token` / `SESSDATA` / 本地路径）脱敏；
+  - `import_media` / `transcribe` / MCP `start_transcribe` 支持 `source_url`、`author`、`platform`、`ingest_method`、`expected_duration`、`clip_start`，分离原始来源链接与 `local_path`；通用网页按内容摘要区分同页多媒体，避免串用缓存。
+- **Chrome / Edge 浏览器扩展（`extensions/videoclue-clipper/`）与本机配对上传**：
+  - 零构建 MIT 扩展，基于 Manifest V3 `Service Worker + Offscreen Document` 支持「快速导入直链媒体」与「录制当前标签页音频（播完后转写，关闭弹窗不中断）」双模式，含智能视频候选排序与手动选择锁定；
+  - 服务端新增显式 6 位配对码授权（`request → approve → claim → revoke`）、流式媒体上传（`POST /api/ingest/upload`）、容器魔数校验、30s 读取超时与并发限流；`serve` 模式新增 `stderr` 启动引导，Web UI 新增顶部配对审批栏与常驻撤销入口。
+- **数据完整性保护、协作取消与性能优化**：
+  - 统一全链路完整性判定（`suspected_partial` / `partial_recording` 不被误跳），建立质量优先级与有界容差（≤5% 且封顶 15s）的短媒体防覆盖保护；
+  - 平台字幕与本地 ASR 后台任务全路径支持协作取消（`CANCELLED` 且不写库），修复任务完成瞬间的内存与 SQLite 状态竞态；
+  - 合集增量同步改批量查库、延迟 `ffprobe` 探测、Web UI 轻量配对轮询（`?brief=1`），精简 `README.md` 与 `SKILL.md`（上下文缩减 35.6%），同步更新 DSH npm 壳包 `dsh-plugin-videoclue` 至 `0.1.5`。
 
 ## 0.1.4
 

@@ -245,15 +245,15 @@ class VideoSeekService:
             finally:
                 BRIDGE_JOB_ID.reset(token)
             try:
+                with self._job_lock:
+                    self._job_results[job_id] = entry
+                    self._job_cancels.pop(job_id, None)
                 result = entry["result"] or {}
                 message = (entry["error"] or {}).get("message", "")
                 if "processed" in result:
                     message = f"{len(result['processed'])} processed, {len(result.get('errors', []))} failed"
                 self._emit(job_id, label, "DONE", entry["status"], message, progress=entry)
             finally:
-                with self._job_lock:
-                    self._job_results[job_id] = entry
-                    self._job_cancels.pop(job_id, None)
                 self._job_slots.release()
 
         try:
