@@ -131,7 +131,9 @@ TOOLS.extend([
     _tool("start_transcribe", "Transcribe a local audio/video file; poll get_job for timestamps and its key. "
           "Pass optional source_url/author/platform when ingesting media obtained from a browser or external tool.",
           {"path": _STRING, "title": _STRING, "language": _STRING, "force": {"type": "boolean"},
-           "source_url": _STRING, "author": _STRING, "platform": _STRING, "ingest_method": _STRING}, ["path"]),
+           "source_url": _STRING, "author": _STRING, "platform": _STRING, "ingest_method": _STRING,
+           "expected_duration": {"type": "number", "minimum": 0},
+           "clip_start": {"type": "number", "minimum": 0}}, ["path"]),
     _tool("start_analysis", "Start a summary, collection digest, or answer. In WorkBuddy mode, answer "
           "llm_pending_requests via llm_reply, then poll get_job; repeat for multi-part summaries.",
           {"kind": {"type": "string", "enum": ["summary", "batch", "ask"]}, "key": _STRING,
@@ -251,6 +253,8 @@ def _call(name: str, args: dict, service: VideoSeekService):
             author=str(args.get("author") or ""),
             platform=str(args.get("platform") or ""),
             ingest_method=str(args.get("ingest_method") or "file"),
+            expected_duration=float(args.get("expected_duration") or 0.0),
+            clip_start=float(args.get("clip_start") or 0.0),
         ))}
     if name == "start_analysis":
         kind = args["kind"]

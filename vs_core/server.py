@@ -1,6 +1,7 @@
 """Zero-dependency HTTP API + SSE progress stream (stdlib http.server)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import mimetypes
@@ -11,6 +12,7 @@ import signal
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,11 +21,12 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .config import Settings, load_settings
-from .errors import AuthRequired, NotFound, VideoSeekError, ValidationError
+from .errors import AuthRequired, NotFound, RateLimited, VideoSeekError, ValidationError
 from .pipeline import MEDIA_SUFFIXES, VideoSeekService
 
 MAX_BODY = 1024 * 1024
 DEFAULT_MAX_UPLOAD_MB = 512
+_UPLOAD_SLOTS = threading.BoundedSemaphore(2)
 _MIME_TO_EXT = {
     "audio/webm": ".webm",
     "video/webm": ".webm",
@@ -41,21 +44,165 @@ _MIME_TO_EXT = {
 logger = logging.getLogger("videoclue")
 
 
-def _pairing_token(settings: Settings) -> str:
-    """Load or generate a local-only pairing token (0600) for browser extensions."""
-    path = settings.data_dir / "extension_token"
-    if path.is_file():
-        token = path.read_text(encoding="utf-8").strip()
-        if len(token) >= 16:
-            return token
-    path.parent.mkdir(parents=True, exist_ok=True)
-    token = secrets.token_urlsafe(24)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(token + "\n", encoding="utf-8")
-    if os.name != "nt":
-        os.chmod(tmp, 0o600)
-    tmp.replace(path)
-    return token
+class PairingRegistry:
+    """User-approved per-client token registry for browser extensions (stored 0600)."""
+
+    def __init__(self, data_dir: Path) -> None:
+        self.path = data_dir / "extension_clients.json"
+        self._lock = threading.Lock()
+        self._pending: dict[str, dict[str, Any]] = {}
+
+    def _load(self) -> dict[str, dict[str, Any]]:
+        if not self.path.is_file():
+            return {}
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _save(self, clients: dict[str, dict[str, Any]]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps(clients, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(tmp, 0o600)
+        tmp.replace(self.path)
+
+    def _prune(self) -> None:
+        now = time.time()
+        expired = [cid for cid, entry in self._pending.items() if entry["expires_at"] <= now]
+        for cid in expired:
+            self._pending.pop(cid, None)
+
+    def request_pairing(self, client_name: str, origin: str = "") -> dict[str, Any]:
+        with self._lock:
+            self._prune()
+            if len(self._pending) >= 16:
+                raise RateLimited("too many pending pairing requests; approve or wait for expiry")
+            challenge_id = secrets.token_hex(12)
+            code = f"{secrets.randbelow(1_000_000):06d}"
+            self._pending[challenge_id] = {
+                "challenge_id": challenge_id,
+                "code": code,
+                "client_name": (client_name or "Browser Extension")[:80],
+                "origin": origin[:120],
+                "expires_at": time.time() + 180,
+                "approved": False,
+                "client_id": None,
+                "token": None,
+            }
+            return {
+                "challenge_id": challenge_id,
+                "code": code,
+                "expires_in_seconds": 180,
+                "message": f"请在本机 VideoClue 网页端批准配对码 {code}。",
+            }
+
+    def approve(self, code: str) -> dict[str, Any]:
+        clean = (code or "").strip()
+        if not clean:
+            raise ValidationError("pairing code is required")
+        with self._lock:
+            self._prune()
+            match = next((e for e in self._pending.values() if secrets.compare_digest(e["code"], clean)), None)
+            if not match:
+                raise NotFound("pairing code not found or expired")
+            if match["approved"]:
+                return {"approved": True, "client_id": match["client_id"], "client_name": match["client_name"]}
+            client_id = f"ext-{secrets.token_hex(6)}"
+            token = secrets.token_urlsafe(24)
+            clients = self._load()
+            clients[client_id] = {
+                "name": match["client_name"],
+                "origin": match["origin"],
+                "token_sha256": hashlib.sha256(token.encode("utf-8")).hexdigest(),
+                "created_at": int(time.time()),
+            }
+            self._save(clients)
+            match["approved"] = True
+            match["client_id"] = client_id
+            match["token"] = token
+            return {"approved": True, "client_id": client_id, "client_name": match["client_name"]}
+
+    def claim(self, challenge_id: str) -> dict[str, Any]:
+        cid = (challenge_id or "").strip()
+        if not cid:
+            raise ValidationError("challenge_id is required")
+        with self._lock:
+            self._prune()
+            entry = self._pending.get(cid)
+            if not entry:
+                return {"status": "expired"}
+            if not entry["approved"]:
+                return {"status": "pending"}
+            token = entry["token"]
+            client_id = entry["client_id"]
+            self._pending.pop(cid, None)
+            return {"status": "approved", "client_id": client_id, "token": token}
+
+    def verify(self, token: str) -> str | None:
+        raw = (token or "").strip()
+        if len(raw) < 16:
+            return None
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        with self._lock:
+            clients = self._load()
+            for client_id, info in clients.items():
+                if secrets.compare_digest(str(info.get("token_sha256") or ""), digest):
+                    return client_id
+        return None
+
+    def revoke(self, client_id: str | None = None) -> int:
+        with self._lock:
+            clients = self._load()
+            if client_id:
+                if client_id in clients:
+                    del clients[client_id]
+                    self._save(clients)
+                    return 1
+                return 0
+            count = len(clients)
+            self._save({})
+            return count
+
+    def list_clients(self) -> list[dict[str, Any]]:
+        with self._lock:
+            clients = self._load()
+            return [
+                {"client_id": cid, "name": info.get("name", ""), "created_at": info.get("created_at", 0)}
+                for cid, info in clients.items()
+            ]
+
+    def list_pending(self) -> list[dict[str, Any]]:
+        with self._lock:
+            self._prune()
+            return [
+                {"code": e["code"], "client_name": e["client_name"], "expires_in": max(0, int(e["expires_at"] - time.time()))}
+                for e in self._pending.values()
+                if not e["approved"]
+            ]
+
+
+def _validate_media_header(head: bytes, ext: str) -> bool:
+    """Lightweight container magic-byte verification to reject HTML/text disguised as media."""
+    if len(head) < 4:
+        return False
+    if ext == ".wav":
+        return head[:4] == b"RIFF" and len(head) >= 12 and head[8:12] == b"WAVE"
+    if ext in {".webm", ".mkv"}:
+        return head[:4] == b"\x1a\x45\xdf\xa3"
+    if ext in {".mp4", ".m4a", ".m4v", ".mov"}:
+        return len(head) >= 8 and b"ftyp" in head[4:12]
+    if ext in {".ogg", ".opus"}:
+        return head[:4] == b"OggS"
+    if ext == ".flac":
+        return head[:4] == b"fLaC"
+    if ext == ".mp3":
+        return head[:3] == b"ID3" or (head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
+    if ext == ".aac":
+        return head[:4] == b"ADIF" or (head[0] == 0xFF and (head[1] & 0xF0) == 0xF0)
+    return True
 
 
 def _max_upload_bytes() -> int:
@@ -82,6 +229,18 @@ class AppHandler(BaseHTTPRequestHandler):
     web_dir: Path
     sse_queues: list[Queue]
     sse_lock: threading.Lock
+    pairing: PairingRegistry | None = None
+
+    def _pairing_registry(self) -> PairingRegistry:
+        cls = type(self)
+        if cls.pairing is None:
+            cls.pairing = PairingRegistry(self.settings.data_dir)
+        return cls.pairing
+
+    def _is_local_ui_origin(self, origin: str) -> bool:
+        if not origin:
+            return True
+        return origin in {f"http://127.0.0.1:{self.settings.port}", f"http://localhost:{self.settings.port}"}
 
     def log_message(self, fmt: str, *args) -> None:
         _log("info", "http", path=fmt % args)
@@ -100,7 +259,8 @@ class AppHandler(BaseHTTPRequestHandler):
             self.send_header(
                 "Access-Control-Allow-Headers",
                 "Content-Type, X-VideoClue-Token, X-Video-Url, X-Video-Title, "
-                "X-Video-Author, X-Video-Platform, X-Ingest-Method, X-Media-Ext, X-Language, X-Force",
+                "X-Video-Author, X-Video-Platform, X-Ingest-Method, X-Media-Ext, "
+                "X-Language, X-Force, X-Expected-Duration, X-Clip-Start",
             )
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -183,16 +343,26 @@ class AppHandler(BaseHTTPRequestHandler):
                 return self._json({"status": "ok"})
             if path == "/ready":
                 return self._json({"ready": True, "capabilities": self.service.capabilities()})
-            if path == "/api/pairing":
+            if path == "/api/pairing/status":
                 client_ip = (self.client_address[0] if self.client_address else "")
                 origin = self.headers.get("Origin", "")
                 if client_ip not in {"127.0.0.1", "::1"} or not self._is_trusted_origin(origin):
-                    raise AuthRequired("pairing is only allowed from local loopback or trusted browser extension")
-                return self._json({
-                    "token": _pairing_token(self.settings),
+                    raise AuthRequired("pairing status is only available on local loopback")
+                caps = self.service.capabilities()
+                eng = caps.get("asr_engine_available")
+                locality = "off" if not eng else ("cloud" if eng == "openai" else "local")
+                reg = self._pairing_registry()
+                resp_data: dict[str, Any] = {
                     "port": self.settings.port,
                     "max_upload_mb": _max_upload_bytes() // (1024 * 1024),
-                })
+                    "asr_engine": eng,
+                    "asr_locality": locality,
+                    "paired_clients": len(reg.list_clients()),
+                }
+                if self._is_local_ui_origin(origin):
+                    resp_data["pending"] = reg.list_pending()
+                    resp_data["clients"] = reg.list_clients()
+                return self._json(resp_data)
             if path == "/api/events":
                 return self._events()
             if path == "/api/capabilities":
@@ -261,9 +431,8 @@ class AppHandler(BaseHTTPRequestHandler):
         if client_ip not in {"127.0.0.1", "::1"}:
             raise AuthRequired("media upload is only allowed on local loopback")
         supplied = (self.headers.get("X-VideoClue-Token") or "").strip()
-        expected = _pairing_token(self.settings)
-        if not supplied or not secrets.compare_digest(supplied, expected):
-            raise AuthRequired("invalid or missing X-VideoClue-Token; pair with GET /api/pairing first")
+        if not self._pairing_registry().verify(supplied):
+            raise AuthRequired("invalid or missing X-VideoClue-Token; complete user-approved pairing first")
 
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -287,6 +456,15 @@ class AppHandler(BaseHTTPRequestHandler):
             val = unquote((self.headers.get(name) or "").strip())
             return val[:max_len]
 
+        def hdr_float(name: str) -> float:
+            raw_v = hdr(name, 32)
+            if not raw_v:
+                return 0.0
+            try:
+                return max(0.0, float(raw_v))
+            except ValueError:
+                return 0.0
+
         source_url = hdr("X-Video-Url", 2000)
         title = hdr("X-Video-Title", 300)
         author = hdr("X-Video-Author", 120)
@@ -294,18 +472,27 @@ class AppHandler(BaseHTTPRequestHandler):
         ingest_method = hdr("X-Ingest-Method", 32) or "browser_upload"
         language = hdr("X-Language", 16) or "auto"
         force = hdr("X-Force", 8).lower() in {"1", "true", "yes"}
+        expected_duration = hdr_float("X-Expected-Duration")
+        clip_start = hdr_float("X-Clip-Start")
 
+        if not _UPLOAD_SLOTS.acquire(blocking=False):
+            raise RateLimited("too many concurrent media uploads; wait for an active upload to finish")
         upload_dir = Path(tempfile.mkdtemp(prefix="videoclue-upload-"))
         media_file = upload_dir / f"upload{ext}"
         try:
             remaining = length
+            head = b""
             with media_file.open("wb") as out:
                 while remaining > 0:
                     chunk = self.rfile.read(min(65536, remaining))
                     if not chunk:
                         raise ValidationError("incomplete media upload stream")
+                    if len(head) < 16:
+                        head += chunk[: 16 - len(head)]
                     out.write(chunk)
                     remaining -= len(chunk)
+            if not _validate_media_header(head, ext):
+                raise ValidationError("uploaded content does not match declared media container", ext=ext)
 
             def run_upload() -> dict:
                 try:
@@ -319,6 +506,8 @@ class AppHandler(BaseHTTPRequestHandler):
                         platform=platform,
                         ingest_method=ingest_method,
                         persist_local_path=False,
+                        expected_duration=expected_duration,
+                        clip_start=clip_start,
                     )
                 finally:
                     shutil.rmtree(upload_dir, ignore_errors=True)
@@ -329,6 +518,8 @@ class AppHandler(BaseHTTPRequestHandler):
         except Exception:
             shutil.rmtree(upload_dir, ignore_errors=True)
             raise
+        finally:
+            _UPLOAD_SLOTS.release()
 
     def do_POST(self) -> None:
         self.request_id = uuid.uuid4().hex[:8]
@@ -337,6 +528,34 @@ class AppHandler(BaseHTTPRequestHandler):
             if path == "/api/ingest/upload":
                 return self._handle_upload()
             data = self._body()
+            if path == "/api/pairing/request":
+                client_ip = (self.client_address[0] if self.client_address else "")
+                origin = self.headers.get("Origin", "")
+                if client_ip not in {"127.0.0.1", "::1"} or not self._is_trusted_origin(origin):
+                    raise AuthRequired("pairing request only allowed on local loopback")
+                return self._json(
+                    self._pairing_registry().request_pairing(self._str(data, "client_name") or "VideoClue Clipper", origin),
+                    201,
+                )
+            if path == "/api/pairing/approve":
+                client_ip = (self.client_address[0] if self.client_address else "")
+                origin = self.headers.get("Origin", "")
+                if client_ip not in {"127.0.0.1", "::1"} or not self._is_local_ui_origin(origin):
+                    raise AuthRequired("pairing approval must come from the local VideoClue Web UI or CLI")
+                return self._json(self._pairing_registry().approve(self._str(data, "code", required=True)))
+            if path == "/api/pairing/claim":
+                client_ip = (self.client_address[0] if self.client_address else "")
+                origin = self.headers.get("Origin", "")
+                if client_ip not in {"127.0.0.1", "::1"} or not self._is_trusted_origin(origin):
+                    raise AuthRequired("pairing claim only allowed on local loopback")
+                return self._json(self._pairing_registry().claim(self._str(data, "challenge_id", required=True)))
+            if path == "/api/pairing/revoke":
+                client_ip = (self.client_address[0] if self.client_address else "")
+                origin = self.headers.get("Origin", "")
+                if client_ip not in {"127.0.0.1", "::1"} or not self._is_local_ui_origin(origin):
+                    raise AuthRequired("pairing revocation must come from the local VideoClue Web UI or CLI")
+                revoked = self._pairing_registry().revoke(self._str(data, "client_id") or None)
+                return self._json({"revoked": revoked})
             if path in ("/api/process", "/api/process/async"):
                 url = self._str(data, "url", required=True)
                 options = dict(

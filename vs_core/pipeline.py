@@ -623,6 +623,8 @@ class VideoSeekService:
         platform: str = "",
         ingest_method: str = "file",
         persist_local_path: bool = True,
+        expected_duration: float = 0.0,
+        clip_start: float = 0.0,
     ) -> dict:
         file = Path(path).expanduser().resolve()
         if not file.is_file():
@@ -632,6 +634,8 @@ class VideoSeekService:
         language = language.strip().lower() or "auto"
         if language != "auto" and not re.fullmatch(r"[a-z]{2,3}", language):
             raise ValidationError("language must be auto or an ISO language code such as zh or en")
+        expected_dur = max(0.0, float(expected_duration or 0.0))
+        start_offset = max(0.0, float(clip_start or 0.0))
 
         clean_source = extract_link(source_url) if source_url.strip() else ""
         local_ref = str(file) if persist_local_path else ""
@@ -640,8 +644,19 @@ class VideoSeekService:
             ident = canonical_identity(clean_source)
             if ident:
                 plat, vid, norm_url = ident
+                eff_plat = platform or plat
+                if eff_plat == "bilibili":
+                    if not self.store.has_transcript(f"bilibili:{vid}"):
+                        alt = f"{vid}_p1" if "_p" not in vid else (vid[:-3] if vid.endswith("_p1") else "")
+                        if alt:
+                            try:
+                                self.store.get_video(f"bilibili:{alt}")
+                                vid = alt
+                            except Exception:
+                                pass
                 video = VideoRef(
-                    platform or plat, vid, norm_url, title or vid,
+                    eff_plat, vid, norm_url, title or vid,
+                    duration=expected_dur,
                     author=author.strip(), local_path=local_ref, ingest_method=method,
                 )
             else:
@@ -649,6 +664,7 @@ class VideoSeekService:
                 vid = f"url-{hashlib.sha256(clean_source.encode('utf-8')).hexdigest()[:20]}"
                 video = VideoRef(
                     plat_clean, vid, clean_source, title or file.stem,
+                    duration=expected_dur,
                     author=author.strip(), local_path=local_ref, ingest_method=method,
                 )
         else:
@@ -657,8 +673,18 @@ class VideoSeekService:
             digest = hashlib.sha256(fingerprint.encode()).hexdigest()[:20]
             video = VideoRef(
                 "local", f"media-{digest}", file.as_uri(), title or file.stem,
+                duration=expected_dur,
                 author=author.strip(), local_path=local_ref, ingest_method=method,
             )
+
+        incoming_wav_dur: float | None = None
+        if file.suffix.lower() == ".wav":
+            try:
+                with wave.open(str(file), "rb") as probe:
+                    if probe.getframerate() > 0:
+                        incoming_wav_dur = probe.getnframes() / probe.getframerate()
+            except (OSError, EOFError, wave.Error):
+                incoming_wav_dur = None
 
         engine = select_engine(self.settings, language)
         settings = self.settings
@@ -679,21 +705,35 @@ class VideoSeekService:
         with _ASR_LOCK:
             cached = None if force else self.store.cached_media(video.key, signature)
             if cached:
-                return {**metadata, "title": cached["title"], "duration": cached["duration"],
-                        "segments": cached["segment_count"], "cached": True, **_quality(cached)}
-            if not force and clean_source and self.store.has_transcript(video.key):
-                existing = self.store.get_video(video.key)
-                seg_count = len(self.store.get_segments(video.key))
-                return {**metadata, "title": existing["title"], "duration": existing["duration"],
-                        "segments": seg_count, "cached": True, **_quality(existing)}
+                cached_incomplete = cached.get("quality") in {"suspected_partial", "partial_recording"}
+                cached_dur = float(cached.get("audio_duration") or cached.get("duration") or 0.0)
+                incoming_longer = (
+                    (incoming_wav_dur is not None and cached_dur > 0 and incoming_wav_dur > cached_dur * 1.15)
+                    or (expected_dur > 0 and cached_dur > 0 and expected_dur > cached_dur * 1.15)
+                )
+                if not cached_incomplete and not incoming_longer:
+                    if persist_local_path and local_ref and cached.get("local_path") != local_ref:
+                        self.store.update_local_path(video.key, local_ref)
+                    return {**metadata, "title": cached["title"], "duration": cached["duration"],
+                            "segments": cached["segment_count"], "cached": True, **_quality(cached)}
             segments, _, audio_duration = self._transcribe_audio(
                 lambda wav: normalize_audio(settings, file, wav), language, engine,
             )
             if not segments:
                 raise ASRError("no speech transcript produced", path=str(file))
-            video.duration = audio_duration or 0
-            count = self.store.save_transcript(video, segments, "asr", language, media_signature=signature,
-                                               audio_duration=audio_duration, force=force)
+            if start_offset > 0:
+                segments = [
+                    Segment(s.start + start_offset, s.end + start_offset, s.text, s.speaker)
+                    for s in segments
+                ]
+            if expected_dur > 0:
+                video.duration = expected_dur
+            elif method != "browser_audio":
+                video.duration = audio_duration or 0
+            count = self.store.save_transcript(
+                video, segments, "asr", language, media_signature=signature,
+                audio_duration=audio_duration, force=force, clip_start=start_offset,
+            )
             stored = self.store.get_video(video.key)
         return {**metadata, "title": stored["title"], "segments": count,
                 "duration": stored["duration"], "cached": False, **_quality(stored)}

@@ -1,46 +1,63 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8">
-  <title>VideoClue · 声迹</title>
-  <link rel="stylesheet" href="popup.css">
+<meta charset="utf-8">
+<title>VideoClue · 声迹 Clipper</title>
+<link rel="stylesheet" href="popup.css">
 </head>
 <body>
   <header class="head">
-    <div class="brand">▶ VideoClue · 声迹</div>
-    <span id="conn" class="pill off">未连接</span>
+    <div class="brand"><span class="mark">▶</span> VideoClue · 声迹</div>
+    <span id="connBadge" class="badge">检测中…</span>
   </header>
 
-  <section class="card" id="metaCard">
-    <div class="label" id="platformLabel">正在检测当前页面…</div>
-    <div class="title" id="videoTitle">—</div>
-    <div class="sub" id="videoInfo"></div>
-    <div class="hint" id="modeHint"></div>
-  </section>
-
-  <section class="actions">
-    <button id="btnFast" class="btn primary" disabled>快速导入（直链媒体）</button>
-    <button id="btnCapture" class="btn secondary">播放转写（采集标签页音频）</button>
-    <div id="recRow" class="rec-row hidden">
-      <span id="recTimer" class="timer">● 00:00</span>
-      <button id="btnStop" class="btn primary small">停止并转写</button>
-      <button id="btnCancelRec" class="btn ghost small">取消</button>
+  <section class="card">
+    <div class="row-between">
+      <label class="label" for="endpoint">本机服务地址（仅限 127.0.0.1 / localhost）</label>
+      <span id="asrBadge" class="pill">ASR 检测中</span>
     </div>
-  </section>
-
-  <section class="status-box hidden" id="statusBox">
-    <div id="statusText">准备就绪</div>
-    <a id="openWeb" class="link hidden" href="#" target="_blank">在 VideoClue 中查看</a>
-  </section>
-
-  <details class="settings">
-    <summary>服务设置（默认 127.0.0.1:8765）</summary>
     <div class="row">
-      <input id="endpointInput" type="url" placeholder="http://127.0.0.1:8765">
-      <button id="btnPair" class="btn ghost small">保存并配对</button>
+      <input id="endpoint" type="text" value="http://127.0.0.1:8765" spellcheck="false">
+      <button id="saveEndpoint" class="ghost small">连接</button>
     </div>
-  </details>
+    <div id="pairingBox" class="pairing-box hidden"></div>
+  </section>
 
+  <section class="card">
+    <div class="row-between">
+      <span class="label">当前页面识别</span>
+      <button id="reprobeBtn" class="ghost small">重新检测</button>
+    </div>
+    <div id="pageTitle" class="title">正在识别当前标签页…</div>
+    <div id="pageMeta" class="meta"></div>
+    <div id="feedWarn" class="warn hidden"></div>
+    <div id="candidateWrap" class="hidden">
+      <label class="label" for="candidateSelect">页面存在多个媒体，请选择目标：</label>
+      <select id="candidateSelect"></select>
+    </div>
+  </section>
+
+  <section class="card actions">
+    <button id="fastImportBtn" class="primary" disabled>快速导入直链媒体</button>
+    <button id="cancelFastBtn" class="danger hidden">取消快速导入</button>
+
+    <div class="divider">或使用后台音频录制（无需保持弹窗打开）</div>
+
+    <button id="startCaptureBtn" class="secondary" disabled>录制当前标签页音频（播完后转写）</button>
+    <div id="captureControls" class="row hidden">
+      <button id="stopCaptureBtn" class="primary">停止并转写</button>
+      <button id="cancelCaptureBtn" class="danger">取消录制</button>
+    </div>
+    <div class="hint">点击开始录制后可关闭本弹窗并正常操作播放器；录完重新点开扩展即可停止并转写。</div>
+  </section>
+
+  <section id="statusBox" class="status hidden"></section>
+  <div id="jobActions" class="row hidden">
+    <button id="cancelJobBtn" class="danger small">取消本机转写任务</button>
+    <button id="openWebBtn" class="ghost small">打开 VideoClue 网页</button>
+  </div>
+
+  <script src="media_select.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

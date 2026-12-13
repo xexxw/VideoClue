@@ -96,6 +96,9 @@ def build_parser() -> argparse.ArgumentParser:
     transcribe.add_argument("--url", default="", help="optional original page URL (e.g. Douyin/XHS) for traceability")
     transcribe.add_argument("--author", default="", help="optional author/creator name")
     transcribe.add_argument("--platform", default="", help="optional platform name (douyin/xiaohongshu/web)")
+    transcribe.add_argument("--ingest-method", default="file", help="ingest method label (default: file)")
+    transcribe.add_argument("--expected-duration", type=float, default=0.0, help="optional expected full video duration (seconds)")
+    transcribe.add_argument("--clip-start", type=float, default=0.0, help="optional start offset (seconds) for partial clips")
     transcribe.add_argument("--force", action="store_true")
 
     videos = sub.add_parser("videos", help="list ingested videos")
@@ -246,6 +249,8 @@ def dispatch(args) -> None:
         out(service.import_media(
             args.path, args.title, args.language, args.force,
             source_url=args.url, author=args.author, platform=args.platform,
+            ingest_method=args.ingest_method,
+            expected_duration=args.expected_duration, clip_start=args.clip_start,
         ))
     elif args.cmd == "videos":
         out(service.videos(args.collection))

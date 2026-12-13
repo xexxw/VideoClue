@@ -289,27 +289,37 @@ class Store:
     # ---- transcripts -------------------------------------------------------
     def save_transcript(self, video: VideoRef, segments: list[Segment], source: str, language: str = "",
                         *, media_signature: str | None = None, force: bool = False,
-                        audio_duration: float | None = None) -> int:
+                        audio_duration: float | None = None, clip_start: float = 0.0) -> int:
         with self._connect() as conn:
             # Serialize the quality comparison and replacement across processes.
             conn.execute("BEGIN IMMEDIATE")
-            old = conn.execute("SELECT duration,coverage FROM videos WHERE key=?", (video.key,)).fetchone()
+            old = conn.execute("SELECT duration,coverage,quality FROM videos WHERE key=?", (video.key,)).fetchone()
             # Unknown durations used to be filled from the last cue, not the media.
             known_duration = old and old["coverage"] is not None and video.platform != "local"
             expected = video.duration or (old["duration"] if known_duration else 0)
             end = max((seg.end for seg in segments), default=0.0)
-            coverage = min(end / expected, 1.0) if expected else None
-            quality = "unknown" if coverage is None else "complete"
-            measured = end if audio_duration is None else min(end, audio_duration)
-            if expected and measured < expected * 0.70:
+            is_clip_recording = video.ingest_method == "browser_audio" or clip_start > 0
+            measured = (
+                audio_duration
+                if (is_clip_recording and audio_duration is not None)
+                else (end if audio_duration is None else min(end, audio_duration))
+            )
+            coverage = min(measured / expected, 1.0) if expected else None
+            if coverage is None:
+                quality = "partial_recording" if is_clip_recording else "unknown"
+            elif measured < expected * 0.70:
                 quality = "suspected_partial"
-                if old and not force:
-                    previous = conn.execute("SELECT MAX(end) FROM segments WHERE video_key=?",
-                                            (video.key,)).fetchone()[0]
-                    if previous and previous >= 0.85 * expected:
-                        raise ValidationError("Shorter transcript rejected. Use force to replace it.",
-                                              reason="previous_transcript_kept", coverage=coverage,
-                                              quality=quality, stage="store")
+            elif is_clip_recording and clip_start > 0:
+                quality = "partial_recording"
+            else:
+                quality = "complete"
+            if expected and measured < expected * 0.70 and old and not force:
+                previous = conn.execute("SELECT MAX(end) FROM segments WHERE video_key=?",
+                                        (video.key,)).fetchone()[0]
+                if old["quality"] not in {"suspected_partial", "partial_recording"} and previous and previous >= 0.85 * expected:
+                    raise ValidationError("Shorter transcript rejected. Use force to replace it.",
+                                          reason="previous_transcript_kept", coverage=coverage,
+                                          quality=quality, stage="store")
             self._upsert_video(conn, video, source, language)
             conn.execute("DELETE FROM media_cache WHERE video_key=?", (video.key,))
             if media_signature and segments:
@@ -344,11 +354,18 @@ class Store:
     def cached_media(self, key: str, signature: str) -> dict | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT title, language, duration, segment_count, quality, coverage, audio_duration, transcript_end FROM videos "
+                "SELECT title, language, duration, segment_count, quality, coverage, "
+                "audio_duration, transcript_end, local_path, ingest_method FROM videos "
                 "JOIN media_cache ON videos.key=media_cache.video_key WHERE key=? AND signature=?",
                 (key, signature),
             ).fetchone()
         return dict(row) if row else None
+
+    def update_local_path(self, key: str, local_path: str) -> None:
+        if not local_path:
+            return
+        with self._connect() as conn:
+            conn.execute("UPDATE videos SET local_path=?, updated_at=? WHERE key=?", (local_path, _now(), key))
 
     def get_segments(self, key: str, limit: int = -1, offset: int = 0, *,
                      start_seconds: float = 0, end_seconds: float | None = None) -> list[Segment]:
@@ -407,6 +424,7 @@ class Store:
                 f"""SELECT key,platform,video_id,title,url,duration,cid,author,published_at,local_path,ingest_method
                     FROM videos
                     WHERE key IN ({marks})
+                    AND quality NOT IN ('suspected_partial', 'partial_recording')
                     AND EXISTS (SELECT 1 FROM segments WHERE video_key=videos.key)""",
                 keys,
             ).fetchall()

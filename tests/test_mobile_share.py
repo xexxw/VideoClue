@@ -19,7 +19,7 @@ from vs_core.adapters.share import canonical_identity, extract_link, mobile_link
 from vs_core.errors import SourceError, ValidationError
 from vs_core.models import Segment, VideoRef
 from vs_core.pipeline import VideoSeekService
-from vs_core.server import AppHandler, _pairing_token
+from vs_core.server import AppHandler, PairingRegistry
 
 
 class MobileShareTests(unittest.TestCase):
@@ -146,12 +146,110 @@ class MobileShareTests(unittest.TestCase):
             self.assertEqual(len(batch["skipped"]), 1)
             self.assertEqual(batch["skipped"][0]["key"], "douyin:987654")
 
-    def test_streaming_upload_pairing_auth_and_temp_cleanup(self):
+    def test_partial_recording_never_blocks_complete_import_or_language_change(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, service_env(tmp)):
+            svc = VideoSeekService()
+            wav2 = Path(tmp) / "clip2s.wav"
+            wav12 = Path(tmp) / "full12s.wav"
+            wav15 = Path(tmp) / "full15s.wav"
+            for path, secs in ((wav2, 2), (wav12, 12), (wav15, 15)):
+                with wave.open(str(path), "wb") as handle:
+                    handle.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                    handle.writeframes(b"\x00\x00" * 16000 * secs)
+
+            calls: list[tuple[str, str]] = []
+
+            class CountingEngine:
+                name = "qwen-mlx"
+
+                def transcribe(self, w, lang):
+                    calls.append((Path(w).name, lang))
+                    name = Path(w).name
+                    secs = 12.0 if "12s" in name else (15.0 if "15s" in name else 2.0)
+                    return [Segment(0.0, secs, f"lang={lang} dur={secs}")]
+
+            url = "https://www.douyin.com/video/555666777"
+            with patch("vs_core.pipeline.select_engine", return_value=CountingEngine()), \
+                    patch("vs_core.pipeline.normalize_audio", side_effect=lambda s, src, dst: src):
+                # 1. Partial 2s recording with unknown expected duration -> partial_recording (never complete)
+                r1 = svc.import_media(
+                    wav2, title="十钟教程", source_url=url,
+                    ingest_method="browser_audio", persist_local_path=False,
+                )
+                self.assertEqual(r1["quality"], "partial_recording")
+                self.assertFalse(r1["cached"])
+                # Partial recording must NOT cause batch pre-parse dedup to skip the URL
+                self.assertNotIn(url, svc.store.ingested_urls([url]))
+
+                # 2. Complete 12s file for the same URL -> must NOT reuse 2s cache; replaces with complete!
+                r2 = svc.import_media(
+                    wav12, title="十钟教程", source_url=url,
+                    ingest_method="browser_fast_import", persist_local_path=False,
+                )
+                self.assertFalse(r2["cached"])
+                self.assertEqual(r2["quality"], "complete")
+                self.assertAlmostEqual(r2["duration"], 12.0, delta=0.5)
+
+                # 3. Same complete 12s video imported as persistent local file -> cache hit + backfills local_path!
+                r2_local = svc.import_media(
+                    wav12, title="十钟教程", source_url=url,
+                    ingest_method="file", persist_local_path=True,
+                )
+                self.assertTrue(r2_local["cached"])
+                self.assertEqual(svc.store.get_video("douyin:555666777")["local_path"], str(wav12.resolve()))
+
+                # 4. Language changed to English -> must NOT reuse Chinese cache!
+                r3 = svc.import_media(
+                    wav15, title="十钟教程", source_url=url, language="en",
+                    ingest_method="file", persist_local_path=True,
+                )
+                self.assertFalse(r3["cached"])
+                self.assertEqual(r3["language"], "en")
+
+            # ASR engine ran 3 times (2s, 12s zh, 15s en), not 1!
+            self.assertEqual(len(calls), 3)
+
+    def test_clip_start_offsets_timestamps_and_bilibili_p1_reconciliation(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, service_env(tmp)):
+            svc = VideoSeekService()
+            wav = Path(tmp) / "clip.wav"
+            with wave.open(str(wav), "wb") as handle:
+                handle.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                handle.writeframes(b"\x00\x00" * 16000 * 2)
+
+            # Seed an existing multi-P Bilibili P1 video (BV1xx411c7mD_p1)
+            svc.store.upsert_video(VideoRef(
+                platform="bilibili", video_id="BV1xx411c7mD_p1",
+                url="https://www.bilibili.com/video/BV1xx411c7mD?p=1", title="多P视频", duration=600.0,
+            ))
+
+            class FakeEngine:
+                name = "qwen-mlx"
+
+                def transcribe(self, w, lang):
+                    return [Segment(0.0, 2.0, "从第五分钟开始录")]
+
+            with patch("vs_core.pipeline.select_engine", return_value=FakeEngine()), \
+                    patch("vs_core.pipeline.normalize_audio", side_effect=lambda s, src, dst: src):
+                res = svc.import_media(
+                    wav, title="多P视频", source_url="https://www.bilibili.com/video/BV1xx411c7mD",
+                    ingest_method="browser_audio", persist_local_path=False,
+                    expected_duration=600.0, clip_start=300.0,
+                )
+            self.assertEqual(res["key"], "bilibili:BV1xx411c7mD_p1")
+            self.assertEqual(res["quality"], "suspected_partial")
+            segs = svc.store.get_segments("bilibili:BV1xx411c7mD_p1")
+            self.assertEqual(len(segs), 1)
+            self.assertAlmostEqual(segs[0].start, 300.0, delta=0.05)
+            self.assertAlmostEqual(segs[0].end, 302.0, delta=0.05)
+
+    def test_streaming_upload_pairing_approval_magic_check_and_revoke(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ, service_env(tmp)):
             svc = VideoSeekService()
             handler = type("BoundHandler", (AppHandler,), {
                 "service": svc, "settings": svc.settings, "web_dir": Path(tmp),
                 "sse_queues": [], "sse_lock": threading.Lock(),
+                "pairing": PairingRegistry(svc.settings.data_dir),
             })
             server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
             port = server.server_address[1]
@@ -159,12 +257,53 @@ class MobileShareTests(unittest.TestCase):
             thread.start()
             base = f"http://127.0.0.1:{port}"
             try:
-                # 1. Pair to get local token
-                with urllib.request.urlopen(f"{base}/api/pairing", timeout=5) as resp:
-                    pair = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(pair["token"], _pairing_token(svc.settings))
+                def post_json(path: str, payload: dict, extra_headers: dict | None = None):
+                    raw = json.dumps(payload).encode("utf-8")
+                    hdrs = {"Content-Type": "application/json", "Content-Length": str(len(raw))}
+                    if extra_headers:
+                        hdrs.update(extra_headers)
+                    req = urllib.request.Request(f"{base}{path}", data=raw, headers=hdrs, method="POST")
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        return r.status, json.loads(r.read().decode("utf-8"))
 
-                # 2. Missing token must return 401
+                # 1. Status exposes ASR locality and zero paired clients
+                with urllib.request.urlopen(f"{base}/api/pairing/status", timeout=5) as resp:
+                    status_info = json.loads(resp.read().decode("utf-8"))
+                self.assertIn(status_info["asr_locality"], {"local", "cloud", "off"})
+                self.assertEqual(status_info["paired_clients"], 0)
+
+                # 2. Extension requests 6-digit pairing code
+                st_code, req_pair = post_json(
+                    "/api/pairing/request",
+                    {"client_name": "Test Clipper"},
+                    {"Origin": "chrome-extension://abcdefghijklmnop"},
+                )
+                self.assertEqual(st_code, 201)
+                self.assertEqual(len(req_pair["code"]), 6)
+
+                # 3. Extension origin CANNOT self-approve! Must return 401
+                with self.assertRaises(urllib.error.HTTPError) as ext_approve:
+                    post_json(
+                        "/api/pairing/approve",
+                        {"code": req_pair["code"]},
+                        {"Origin": "chrome-extension://abcdefghijklmnop"},
+                    )
+                self.assertEqual(ext_approve.exception.code, 401)
+
+                # 4. Local Web UI / loopback approves the 6-digit code, then extension claims token
+                st_ok, approved = post_json("/api/pairing/approve", {"code": req_pair["code"]})
+                self.assertEqual(st_ok, 200)
+                self.assertTrue(approved["client_id"])
+                _, claimed = post_json(
+                    "/api/pairing/claim",
+                    {"challenge_id": req_pair["challenge_id"]},
+                    {"Origin": "chrome-extension://abcdefghijklmnop"},
+                )
+                self.assertEqual(claimed["status"], "approved")
+                token = claimed["token"]
+                self.assertTrue(token)
+
+                # 5. Missing token must return 401
                 req_no_auth = urllib.request.Request(
                     f"{base}/api/ingest/upload", data=b"abc",
                     headers={"Content-Type": "audio/webm", "Content-Length": "3"}, method="POST",
@@ -173,7 +312,23 @@ class MobileShareTests(unittest.TestCase):
                     urllib.request.urlopen(req_no_auth, timeout=5)
                 self.assertEqual(no_auth.exception.code, 401)
 
-                # 3. Valid streaming upload with token creates job, preserves metadata, cleans temp file
+                # 6. Fake HTML/text disguised as .mp4 must fail magic-byte validation with 400
+                fake_mp4 = b"<html><body>403 Forbidden</body></html>"
+                req_bad_magic = urllib.request.Request(
+                    f"{base}/api/ingest/upload",
+                    data=fake_mp4,
+                    headers={
+                        "Content-Type": "video/mp4",
+                        "Content-Length": str(len(fake_mp4)),
+                        "X-VideoClue-Token": token,
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as bad_magic:
+                    urllib.request.urlopen(req_bad_magic, timeout=5)
+                self.assertEqual(bad_magic.exception.code, 400)
+
+                # 7. Valid streaming upload with token creates job, preserves metadata & clip_start, cleans temp file
                 wav_path = Path(tmp) / "sample.wav"
                 with wave.open(str(wav_path), "wb") as w:
                     w.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
@@ -199,12 +354,14 @@ class MobileShareTests(unittest.TestCase):
                         headers={
                             "Content-Type": "audio/wav",
                             "Content-Length": str(len(payload)),
-                            "X-VideoClue-Token": pair["token"],
+                            "X-VideoClue-Token": token,
                             "X-Video-Url": "https://www.xiaohongshu.com/explore/deadbeef1234",
                             "X-Video-Title": urllib.parse.quote("小红书测试"),
                             "X-Video-Author": urllib.parse.quote("作者甲"),
                             "X-Video-Platform": "xiaohongshu",
                             "X-Ingest-Method": "browser_audio",
+                            "X-Expected-Duration": "120",
+                            "X-Clip-Start": "15",
                         },
                         method="POST",
                     )
@@ -221,10 +378,29 @@ class MobileShareTests(unittest.TestCase):
                 self.assertEqual(st["result"]["key"], "xiaohongshu:deadbeef1234")
                 video_row = svc.store.get_video("xiaohongshu:deadbeef1234")
                 self.assertEqual(video_row["url"], "https://www.xiaohongshu.com/explore/deadbeef1234")
-                self.assertEqual(video_row["local_path"], "")  # temp upload path not persisted
+                self.assertEqual(video_row["local_path"], "")
                 self.assertEqual(video_row["ingest_method"], "browser_audio")
+                segs = svc.store.get_segments("xiaohongshu:deadbeef1234")
+                self.assertAlmostEqual(segs[0].start, 15.0, delta=0.05)
                 self.assertTrue(uploaded_paths)
-                self.assertFalse(uploaded_paths[0].exists())  # temp upload cleaned up
+                self.assertFalse(uploaded_paths[0].exists())
+
+                # 8. Revoking client immediately invalidates its token (401)
+                _, rev = post_json("/api/pairing/revoke", {"client_id": approved["client_id"]})
+                self.assertEqual(rev["revoked"], 1)
+                req_revoked = urllib.request.Request(
+                    f"{base}/api/ingest/upload",
+                    data=payload,
+                    headers={
+                        "Content-Type": "audio/wav",
+                        "Content-Length": str(len(payload)),
+                        "X-VideoClue-Token": token,
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as after_revoke:
+                    urllib.request.urlopen(req_revoked, timeout=5)
+                self.assertEqual(after_revoke.exception.code, 401)
             finally:
                 server.shutdown()
                 server.server_close()

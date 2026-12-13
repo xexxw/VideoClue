@@ -314,4 +314,42 @@ document.querySelectorAll('.tab').forEach((tab) => tab.addEventListener('click',
   es.onerror = () => {
     if (!sseWarned) { sseWarned = true; setStatus('实时进度通道断开，功能仍可正常使用'); }
   };
+  pollPairingRequests();
+  setInterval(pollPairingRequests, 4000);
 })();
+
+async function pollPairingRequests() {
+  const bar = $('pairingBar');
+  if (!bar) return;
+  try {
+    const info = await api('/api/pairing/status');
+    const pending = info.pending || [];
+    if (!pending.length) {
+      bar.classList.add('hidden');
+      bar.innerHTML = '';
+      return;
+    }
+    const req = pending[0];
+    bar.classList.remove('hidden');
+    bar.innerHTML = `
+      <span>浏览器扩展「${esc(req.client_name)}」请求配对，核对配对码：</span>
+      <code>${esc(req.code)}</code>
+      <button class="primary small" id="approvePairBtn">批准配对</button>
+      ${info.paired_clients ? `<button class="ghost small" id="revokeAllPairsBtn">撤销全部已配对 (${info.paired_clients})</button>` : ''}
+    `;
+    $('approvePairBtn')?.addEventListener('click', async () => {
+      try {
+        await post('/api/pairing/approve', { code: req.code });
+        setStatus(`已批准扩展「${req.client_name}」配对`);
+        pollPairingRequests();
+      } catch (e) { setStatus(e.message, true); }
+    });
+    $('revokeAllPairsBtn')?.addEventListener('click', async () => {
+      try {
+        await post('/api/pairing/revoke', { all: true });
+        setStatus('已撤销全部浏览器扩展配对');
+        pollPairingRequests();
+      } catch (e) { setStatus(e.message, true); }
+    });
+  } catch (_) { /* ignore when server offline */ }
+}
