@@ -279,6 +279,13 @@ async function refreshJobs() {
 }
 
 $('refreshJobs')?.addEventListener('click', refreshJobs);
+$('revokePairsBtn')?.addEventListener('click', async () => {
+  try {
+    await post('/api/pairing/revoke', { all: true });
+    setStatus('已撤销全部浏览器扩展配对');
+    pollPairingRequests();
+  } catch (e) { setStatus(e.message, true); }
+});
 
 document.querySelectorAll('.tab').forEach((tab) => tab.addEventListener('click', () => {
   document.querySelectorAll('.tab').forEach((t) => t.classList.remove('active'));
@@ -323,6 +330,11 @@ async function pollPairingRequests() {
   if (!bar) return;
   try {
     const info = await api('/api/pairing/status');
+    const pairedCount = Number(info.paired_clients || 0);
+    const pairedLabel = $('pairedClientsLabel');
+    const revokeBtn = $('revokePairsBtn');
+    if (pairedLabel) pairedLabel.textContent = `已配对扩展：${pairedCount}`;
+    if (revokeBtn) revokeBtn.classList.toggle('hidden', pairedCount <= 0);
     const pending = info.pending || [];
     if (!pending.length) {
       bar.classList.add('hidden');

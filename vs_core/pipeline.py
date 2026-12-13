@@ -7,6 +7,8 @@ import math
 import wave
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -27,7 +29,7 @@ from .errors import ASRError, LLMError, NotFound, RateLimited, ValidationError, 
 from .http import HttpClient
 from .llm import BRIDGE_JOB_ID, LLMClient
 from .models import Segment, VideoRef
-from .store import Store
+from .store import INCOMPLETE_QUALITIES, Store
 from . import subtitles as sub
 
 ProgressFn = Callable[[dict], None]
@@ -38,6 +40,42 @@ MEDIA_SUFFIXES = frozenset({
 _ASR_LOCK = threading.RLock()
 _BILI_BVID_RE = re.compile(r"(BV[0-9A-Za-z]{10})", re.I)
 _BILI_PART_RE = re.compile(r"[?&]p=(\d+)")
+
+
+class _JobCancelled(Exception):
+    """Internal cooperative cancellation signal for background jobs."""
+
+
+def _probe_media_duration(ffmpeg_bin: str, path: Path) -> float | None:
+    """Best-effort media duration probe for WAV (stdlib) and MP4/WebM/M4A (ffprobe)."""
+    if path.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(path), "rb") as probe:
+                if probe.getframerate() > 0:
+                    return probe.getnframes() / probe.getframerate()
+        except (OSError, EOFError, wave.Error):
+            return None
+    ffprobe = ""
+    if ffmpeg_bin:
+        cand = Path(ffmpeg_bin).with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
+        if cand.is_file():
+            ffprobe = str(cand)
+    ffprobe = ffprobe or shutil.which("ffprobe") or ""
+    if not ffprobe:
+        return None
+    try:
+        proc = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if proc.returncode == 0:
+            val = float((proc.stdout or "").strip())
+            if math.isfinite(val) and val > 0:
+                return val
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return None
 
 
 def result_status(result: dict) -> str:
@@ -181,10 +219,13 @@ class VideoSeekService:
         def runner() -> None:
             token = BRIDGE_JOB_ID.set(job_id)
             try:
+                self._check_cancelled()
                 result = run()
                 status = result_status(result)
                 error = result["errors"][0] if status == "FAILED" else None
                 entry = {"status": status, "result": result, "error": error}
+            except _JobCancelled:
+                entry = {"status": "CANCELLED", "result": {"cancelled": True}, "error": None}
             except VideoSeekError as exc:
                 entry = {"status": "FAILED", "result": None, "error": exc.as_dict()}
             except Exception as exc:
@@ -228,6 +269,10 @@ class VideoSeekService:
         with self._job_lock:
             ev = self._job_cancels.get(job_id)
         return bool(ev and ev.is_set())
+
+    def _check_cancelled(self) -> None:
+        if self.is_cancelled(BRIDGE_JOB_ID.get()):
+            raise _JobCancelled()
 
     def cancel_job(self, job_id: str) -> dict:
         """Request cooperative cancellation of an active background job."""
@@ -453,7 +498,7 @@ class VideoSeekService:
                 errors.append({"url": url, "code": "unexpected", "message": str(exc)[:300]})
                 continue
 
-            if url in known or (not force and self.store.has_transcript(video.key)):
+            if url in known or (not force and self.store.has_complete_transcript(video.key)):
                 if collection_id:
                     self.store.upsert_video(video)
                     self.store.new_items(collection_id, [video.key])
@@ -465,6 +510,9 @@ class VideoSeekService:
                 if collection_id:
                     self.store.new_items(collection_id, [video.key])
                 processed.append(item)
+            except _JobCancelled:
+                cancelled = True
+                break
             except VideoSeekError as exc:
                 if subtitle_only and exc.code in {"subtitle_not_found", "auth_required", "asr_error"}:
                     skipped.append({"key": video.key, "url": url, "title": video.title,
@@ -517,17 +565,22 @@ class VideoSeekService:
             )
             fresh = set(self.store.new_items(collection_id, [v.key for v in videos]))
             if not force:
-                videos = [v for v in parsed.videos if v.key in fresh]
+                videos = [
+                    v for v in parsed.videos
+                    if v.key in fresh or not self.store.has_complete_transcript(v.key)
+                ]
 
         processed: list[dict] = []
         errors: list[dict] = []
         skipped: list[dict] = []
         for video in videos:
-            if not force and self.store.has_transcript(video.key):
+            if not force and self.store.has_complete_transcript(video.key):
                 skipped.append({"key": video.key, "title": video.title, "reason": "already ingested"})
                 continue
             try:
                 processed.append(self._process_one(adapter, video, summarize, level, force=force))
+            except _JobCancelled:
+                raise
             except VideoSeekError as exc:
                 errors.append({"key": video.key, "title": video.title, **exc.as_dict()})
             except Exception as exc:  # never let one bad video abort a collection
@@ -599,17 +652,21 @@ class VideoSeekService:
         engine = engine or select_engine(self.settings, language)
         # Limit inference and scratch audio to one job per service process.
         with _ASR_LOCK, tempfile.TemporaryDirectory(prefix="videoclue-") as tmp:
+            self._check_cancelled()
             try:
                 wav = prepare(Path(tmp) / "audio.wav")
             except VideoSeekError as exc:
                 exc.context.setdefault("stage", "audio")
                 raise
+            self._check_cancelled()
             try:
                 with wave.open(str(wav), "rb") as audio:
                     duration = audio.getnframes() / audio.getframerate()
             except (OSError, EOFError, wave.Error):
                 duration = None
-            return engine.transcribe(wav, language), engine.name, duration
+            segments = engine.transcribe(wav, language)
+            self._check_cancelled()
+            return segments, engine.name, duration
 
     def import_media(
         self,
@@ -677,14 +734,7 @@ class VideoSeekService:
                 author=author.strip(), local_path=local_ref, ingest_method=method,
             )
 
-        incoming_wav_dur: float | None = None
-        if file.suffix.lower() == ".wav":
-            try:
-                with wave.open(str(file), "rb") as probe:
-                    if probe.getframerate() > 0:
-                        incoming_wav_dur = probe.getnframes() / probe.getframerate()
-            except (OSError, EOFError, wave.Error):
-                incoming_wav_dur = None
+        incoming_dur = _probe_media_duration(self.settings.ffmpeg_bin, file)
 
         engine = select_engine(self.settings, language)
         settings = self.settings
@@ -702,23 +752,33 @@ class VideoSeekService:
         metadata = {"key": video.key, "source": "asr", "engine": engine.name,
                     "timestamp_precision": timing_for_engine(engine.name), "language": language,
                     "ingest_method": method}
+        self._check_cancelled()
         with _ASR_LOCK:
+            self._check_cancelled()
             cached = None if force else self.store.cached_media(video.key, signature)
             if cached:
-                cached_incomplete = cached.get("quality") in {"suspected_partial", "partial_recording"}
+                cached_incomplete = cached.get("quality") in INCOMPLETE_QUALITIES
                 cached_dur = float(cached.get("audio_duration") or cached.get("duration") or 0.0)
+                upgrading_recording = cached.get("ingest_method") == "browser_audio" and method != "browser_audio"
                 incoming_longer = (
-                    (incoming_wav_dur is not None and cached_dur > 0 and incoming_wav_dur > cached_dur * 1.15)
-                    or (expected_dur > 0 and cached_dur > 0 and expected_dur > cached_dur * 1.15)
+                    (incoming_dur is not None and cached_dur > 0
+                     and incoming_dur > cached_dur * 1.05 and incoming_dur - cached_dur >= 0.5)
+                    or (expected_dur > 0 and cached_dur > 0
+                        and expected_dur > cached_dur * 1.05 and expected_dur - cached_dur >= 0.5)
                 )
-                if not cached_incomplete and not incoming_longer:
-                    if persist_local_path and local_ref and cached.get("local_path") != local_ref:
+                if not cached_incomplete and not upgrading_recording and not incoming_longer:
+                    dur_matches = (
+                        cached_dur <= 0 or incoming_dur is None
+                        or abs(incoming_dur - cached_dur) <= max(2.0, cached_dur * 0.10)
+                    )
+                    if persist_local_path and local_ref and dur_matches and cached.get("local_path") != local_ref:
                         self.store.update_local_path(video.key, local_ref)
                     return {**metadata, "title": cached["title"], "duration": cached["duration"],
                             "segments": cached["segment_count"], "cached": True, **_quality(cached)}
             segments, _, audio_duration = self._transcribe_audio(
                 lambda wav: normalize_audio(settings, file, wav), language, engine,
             )
+            self._check_cancelled()
             if not segments:
                 raise ASRError("no speech transcript produced", path=str(file))
             if start_offset > 0:
@@ -730,6 +790,7 @@ class VideoSeekService:
                 video.duration = expected_dur
             elif method != "browser_audio":
                 video.duration = audio_duration or 0
+            self._check_cancelled()
             count = self.store.save_transcript(
                 video, segments, "asr", language, media_signature=signature,
                 audio_duration=audio_duration, force=force, clip_start=start_offset,

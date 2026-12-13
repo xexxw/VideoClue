@@ -1,4 +1,4 @@
-/* Pure helpers for loopback validation, page classification, and media candidate scoring.
+/* Pure helpers for loopback validation, page classification, media candidate scoring, and selection lock.
  * Compatible with both browser global scope and Node.js CommonJS tests. */
 (function (root) {
   'use strict';
@@ -80,6 +80,14 @@
     return { platform: 'web', canonicalUrl: rawUrl, isFeedPage: false };
   }
 
+  function candidateKey(cand) {
+    const tag = String(cand?.tag || 'video').toLowerCase();
+    const src = String(cand?.src || '').trim();
+    const dur = Number.isFinite(cand?.duration) && cand.duration > 0 ? Math.round(cand.duration) : 0;
+    if (src) return `${tag}|${src}|${dur}`;
+    return `${tag}|idx:${cand?.index ?? 0}|${dur}`;
+  }
+
   function scoreCandidate(cand, viewport) {
     const vw = Math.max(1, Number(viewport?.width) || 1280);
     const vh = Math.max(1, Number(viewport?.height) || 720);
@@ -108,17 +116,15 @@
         score += Math.round(150 * Math.max(0, 1 - dist));
       }
     } else if (cand.tag === 'audio') {
-      // <audio> elements are often hidden; give modest score if actively playing.
       score += playing ? 300 : 50;
     }
 
     if (!cand.muted && Number(cand.volume ?? 1) > 0) score += 80;
     const src = String(cand.src || '');
     if (/^https?:\/\//i.test(src)) score += 40;
-    // Bounded duration tie-breaker (max +30) so a longer preloaded paused video never beats a playing visible one.
     score += Math.min(30, Math.floor(dur / 30));
 
-    return { ...cand, playing, visibleRatio, score };
+    return { ...cand, key: candidateKey(cand), playing, visibleRatio, score };
   }
 
   function rankCandidates(candidates, viewport) {
@@ -128,7 +134,26 @@
     return { candidates: scored, best: scored[0] || null, ambiguous };
   }
 
-  const api = { normalizeLoopbackEndpoint, classifyPageUrl, scoreCandidate, rankCandidates };
+  function resolveSelection(candidates, selectedKey, manualSelected) {
+    const list = candidates || [];
+    if (!manualSelected || !selectedKey) {
+      return { selected: list[0] || null, index: list.length ? 0 : -1, missing: false };
+    }
+    const idx = list.findIndex((c) => c.key === selectedKey);
+    if (idx >= 0) {
+      return { selected: list[idx], index: idx, missing: false };
+    }
+    return { selected: null, index: -1, missing: true };
+  }
+
+  const api = {
+    normalizeLoopbackEndpoint,
+    classifyPageUrl,
+    candidateKey,
+    scoreCandidate,
+    rankCandidates,
+    resolveSelection,
+  };
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api;
   } else {

@@ -95,6 +95,7 @@ class PairingRegistry:
             return {
                 "challenge_id": challenge_id,
                 "code": code,
+                "expires_in": 180,
                 "expires_in_seconds": 180,
                 "message": f"请在本机 VideoClue 网页端批准配对码 {code}。",
             }
@@ -479,12 +480,17 @@ class AppHandler(BaseHTTPRequestHandler):
             raise RateLimited("too many concurrent media uploads; wait for an active upload to finish")
         upload_dir = Path(tempfile.mkdtemp(prefix="videoclue-upload-"))
         media_file = upload_dir / f"upload{ext}"
+        prev_timeout = self.connection.gettimeout()
         try:
+            self.connection.settimeout(30.0)
             remaining = length
             head = b""
             with media_file.open("wb") as out:
                 while remaining > 0:
-                    chunk = self.rfile.read(min(65536, remaining))
+                    try:
+                        chunk = self.rfile.read(min(65536, remaining))
+                    except (TimeoutError, OSError) as exc:
+                        raise ValidationError("media upload timed out or connection dropped") from exc
                     if not chunk:
                         raise ValidationError("incomplete media upload stream")
                     if len(head) < 16:
@@ -519,6 +525,10 @@ class AppHandler(BaseHTTPRequestHandler):
             shutil.rmtree(upload_dir, ignore_errors=True)
             raise
         finally:
+            try:
+                self.connection.settimeout(prev_timeout)
+            except OSError:
+                pass
             _UPLOAD_SLOTS.release()
 
     def do_POST(self) -> None:

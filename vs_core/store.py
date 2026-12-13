@@ -135,6 +135,13 @@ def _db_lock(path: Path) -> threading.RLock:
         return lock
 
 
+INCOMPLETE_QUALITIES = ("suspected_partial", "partial_recording")
+_COMPLETE_TRANSCRIPT_FILTER = (
+    "NOT (COALESCE(quality, '') = 'partial_recording' "
+    "OR (COALESCE(quality, '') = 'suspected_partial' AND COALESCE(ingest_method, '') = 'browser_audio'))"
+)
+
+
 class Store:
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
@@ -296,7 +303,8 @@ class Store:
             old = conn.execute("SELECT duration,coverage,quality FROM videos WHERE key=?", (video.key,)).fetchone()
             # Unknown durations used to be filled from the last cue, not the media.
             known_duration = old and old["coverage"] is not None and video.platform != "local"
-            expected = video.duration or (old["duration"] if known_duration else 0)
+            old_expected = float(old["duration"] or 0.0) if (known_duration and not force) else 0.0
+            expected = max(float(video.duration or 0.0), old_expected)
             end = max((seg.end for seg in segments), default=0.0)
             is_clip_recording = video.ingest_method == "browser_audio" or clip_start > 0
             measured = (
@@ -305,18 +313,25 @@ class Store:
                 else (end if audio_duration is None else min(end, audio_duration))
             )
             coverage = min(measured / expected, 1.0) if expected else None
-            if coverage is None:
-                quality = "partial_recording" if is_clip_recording else "unknown"
+            if is_clip_recording:
+                if coverage is None or clip_start > 0:
+                    quality = "partial_recording"
+                elif measured < expected * 0.70:
+                    quality = "suspected_partial"
+                elif measured < expected * 0.95:
+                    quality = "partial_recording"
+                else:
+                    quality = "complete"
+            elif coverage is None:
+                quality = "unknown"
             elif measured < expected * 0.70:
                 quality = "suspected_partial"
-            elif is_clip_recording and clip_start > 0:
-                quality = "partial_recording"
             else:
                 quality = "complete"
             if expected and measured < expected * 0.70 and old and not force:
                 previous = conn.execute("SELECT MAX(end) FROM segments WHERE video_key=?",
                                         (video.key,)).fetchone()[0]
-                if old["quality"] not in {"suspected_partial", "partial_recording"} and previous and previous >= 0.85 * expected:
+                if old["quality"] not in INCOMPLETE_QUALITIES and previous and previous >= 0.85 * expected:
                     raise ValidationError("Shorter transcript rejected. Use force to replace it.",
                                           reason="previous_transcript_kept", coverage=coverage,
                                           quality=quality, stage="store")
@@ -405,6 +420,19 @@ class Store:
             row = conn.execute("SELECT 1 FROM segments WHERE video_key=? LIMIT 1", (key,)).fetchone()
         return row is not None
 
+    def has_complete_transcript(self, key: str) -> bool:
+        """True only when a non-partial-recording transcript exists (unified across all ingest paths)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""SELECT 1 FROM videos
+                    WHERE key=?
+                      AND {_COMPLETE_TRANSCRIPT_FILTER}
+                      AND EXISTS (SELECT 1 FROM segments WHERE video_key=videos.key)
+                    LIMIT 1""",
+                (key,),
+            ).fetchone()
+        return row is not None
+
     def ingested_urls(self, urls: list[str]) -> dict[str, VideoRef]:
         """Stage-1 pre-parse dedup for canonical single-video URLs (Bilibili/Douyin/XHS/YouTube)."""
         key_to_urls: dict[str, list[str]] = {}
@@ -424,7 +452,7 @@ class Store:
                 f"""SELECT key,platform,video_id,title,url,duration,cid,author,published_at,local_path,ingest_method
                     FROM videos
                     WHERE key IN ({marks})
-                    AND quality NOT IN ('suspected_partial', 'partial_recording')
+                    AND {_COMPLETE_TRANSCRIPT_FILTER}
                     AND EXISTS (SELECT 1 FROM segments WHERE video_key=videos.key)""",
                 keys,
             ).fetchall()
@@ -441,7 +469,7 @@ class Store:
         return result
 
     def existing_keys(self, keys: list[str]) -> set[str]:
-        """Return subset of keys that already have transcripts stored."""
+        """Return subset of keys that already have complete transcripts stored."""
         unique = [k for k in dict.fromkeys(keys) if k]
         if not unique:
             return set()
@@ -451,7 +479,10 @@ class Store:
                 batch = unique[i : i + 200]
                 placeholders = ",".join("?" for _ in batch)
                 rows = conn.execute(
-                    f"SELECT DISTINCT video_key FROM segments WHERE video_key IN ({placeholders})",
+                    f"""SELECT key FROM videos
+                        WHERE key IN ({placeholders})
+                          AND {_COMPLETE_TRANSCRIPT_FILTER}
+                          AND EXISTS (SELECT 1 FROM segments WHERE video_key=videos.key)""",
                     batch,
                 ).fetchall()
                 found.update(row[0] for row in rows)

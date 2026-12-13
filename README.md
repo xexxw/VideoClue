@@ -20,7 +20,7 @@
 - **B 站**支持视频页和 b23.tv 短链。部分字幕需要登录。取不到字幕时，需能读取音频并已配置语音识别。
 - **抖音、小红书（实验性）**支持尝试解析单条视频（可自动从分享文案提取单条链接，识别抖音 `video`/`modal_id` 和小红书 `explore`/`discovery/item` 地址，短链受控最多 3 跳跳转；图文笔记不适用）。
 - 由于平台反爬与登录限制，直接链接解析并不保证对所有视频稳定成功（尚未宣称全量稳定支持）。若解析失败，推荐两种零逆向方式：
-  1. **Chrome / Edge 浏览器扩展（实验原型）**：加载 `extensions/videoclue-clipper/`，连接本机 `http://127.0.0.1:8765`（首次自动配对 `X-VideoClue-Token`），支持「快速导入（直链媒体）」与「播放转写（用户授权 `tabCapture` 采集标签页音频，不含 DRM 保护内容）」。
+  1. **Chrome / Edge 浏览器扩展（实验原型）**：加载 `extensions/videoclue-clipper/`，仅限连接本机 `http://127.0.0.1:8765`（首次使用需通过 6 位配对码在本机 VideoClue 网页端由用户明确批准，并支持随时撤销），支持「快速导入直链媒体」与「录制当前标签页音频（播完后转写，基于后台 Offscreen `tabCapture`，不含 DRM 保护内容）」。
   2. **本地音视频带原链接入库**：`python -m vs_core transcribe <文件> --url "<原视频链接>" --title "<标题>" --author "<作者>"`，或通过 MCP `start_transcribe` 传入 `source_url`，入库后保留原链接追溯与去重。
 - 如需配置 `yt-dlp` 登录态，可将 `VS_YT_COOKIES_FILE` 设为单站点 Netscape 格式 Cookie 文件路径（支持 `~` 展开，调用时自动使用临时副本，不修改原文件）。切勿将 Cookie 或带 `xsec_token` 等令牌的链接贴到公开反馈中。
 - **许可与安全边界**：VideoClue 核心代码与扩展均为 MIT 协议、零第三方核心依赖，不内置任何逆向签名爬虫；仅在本机处理用户有权访问的内容。

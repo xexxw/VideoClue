@@ -1,4 +1,4 @@
-/* VideoClue Clipper Popup: pairing, smart video detection, bounded fast import, and persistent tab recording. */
+/* VideoClue Clipper Popup: delegates pairing, fast import & tab capture to Service Worker; preserves manual media choice. */
 'use strict';
 
 const $ = (id) => document.getElementById(id);
@@ -8,15 +8,17 @@ const ui = {
   endpoint: 'http://127.0.0.1:8765',
   token: '',
   clientId: '',
+  pendingPairing: null,
   connected: false,
   maxUploadMb: 200,
   asrEngine: 'none',
   asrLocality: 'off',
   tab: null,
   pageInfo: null,
+  manualSelection: false,
+  selectedCandidateKey: '',
   selectedCandidateIdx: 0,
-  fastAbort: null,
-  pairingTimer: null,
+  pairingUiTimer: null,
   jobTimer: null,
   activeJobId: '',
   swState: null,
@@ -40,10 +42,20 @@ function setStatus(text, kind = '') {
   box.className = 'status' + (kind ? ' ' + kind : '');
 }
 
+function currentCandidate() {
+  const cands = ui.pageInfo?.candidates || [];
+  if (ui.manualSelection && ui.selectedCandidateKey) {
+    return cands.find((c) => c.key === ui.selectedCandidateKey) || null;
+  }
+  return cands[ui.selectedCandidateIdx] || cands[0] || null;
+}
+
 function updateButtons() {
   const ready = ui.connected && Boolean(ui.token);
-  const recActive = ui.swState && (ui.swState.phase === 'recording' || ui.swState.phase === 'uploading');
-  const fastActive = Boolean(ui.fastAbort);
+  const swPhase = ui.swState?.phase || 'idle';
+  const swMode = ui.swState?.mode || '';
+  const recActive = swMode === 'tab_capture' && (swPhase === 'recording' || swPhase === 'uploading');
+  const fastActive = swMode === 'fast_import' && (swPhase === 'downloading' || swPhase === 'uploading');
   const cand = currentCandidate();
   const hasDirectUrl = cand && /^https?:\/\//i.test(cand.src || '');
 
@@ -54,32 +66,26 @@ function updateButtons() {
   $('startCaptureBtn').disabled = !ready || recActive || fastActive || !ui.tab;
   $('startCaptureBtn').classList.toggle('hidden', recActive);
   $('captureControls').classList.toggle('hidden', !recActive);
-  $('stopCaptureBtn').disabled = ui.swState?.phase === 'uploading';
+  $('stopCaptureBtn').disabled = swPhase === 'uploading';
 
   const hasJob = Boolean(ui.activeJobId);
   $('jobActions').classList.toggle('hidden', !hasJob);
-}
-
-function currentCandidate() {
-  const cands = ui.pageInfo?.candidates || [];
-  return cands[ui.selectedCandidateIdx] || cands[0] || null;
+  $('cancelJobBtn').disabled = swPhase === 'cancelling';
+  $('cancelJobBtn').textContent = swPhase === 'cancelling' ? '取消中…' : '取消本机转写任务';
 }
 
 async function loadStorage() {
-  const saved = await chrome.storage.local.get(['vcEndpoint', 'vcToken', 'vcClientId']);
+  const saved = await chrome.storage.local.get(['vcEndpoint', 'vcToken', 'vcClientId', 'vcPendingPairing']);
   const ep = Select.normalizeLoopbackEndpoint(saved.vcEndpoint || 'http://127.0.0.1:8765');
   ui.endpoint = ep || 'http://127.0.0.1:8765';
   ui.token = saved.vcToken || '';
   ui.clientId = saved.vcClientId || '';
+  ui.pendingPairing = saved.vcPendingPairing || null;
   $('endpoint').value = ui.endpoint;
 }
 
-async function saveStorage() {
-  await chrome.storage.local.set({
-    vcEndpoint: ui.endpoint,
-    vcToken: ui.token,
-    vcClientId: ui.clientId,
-  });
+async function saveEndpointStorage() {
+  await chrome.storage.local.set({ vcEndpoint: ui.endpoint });
 }
 
 function renderAsrBadge() {
@@ -101,8 +107,9 @@ function renderAsrBadge() {
   }
 }
 
-function renderPairingBox(pending = null) {
+function renderPairingBox() {
   const box = $('pairingBox');
+  clearInterval(ui.pairingUiTimer);
   if (!ui.connected) {
     box.className = 'pairing-box hidden';
     box.innerHTML = '';
@@ -117,21 +124,40 @@ function renderPairingBox(pending = null) {
       </div>
     `;
     $('unpairBtn').addEventListener('click', async () => {
-      ui.token = '';
-      ui.clientId = '';
-      await saveStorage();
-      renderPairingBox();
-      updateButtons();
+      const resp = await chrome.runtime.sendMessage({ type: 'CLEAR_PAIRING' });
+      applyPairingState(resp?.pairing || { token: '', clientId: '', pending: null });
       setStatus('已清除本地配对凭证，请重新发起配对');
     });
     return;
   }
-  if (pending) {
+  if (ui.pendingPairing && Date.now() < Number(ui.pendingPairing.expiresAt || 0)) {
+    const p = ui.pendingPairing;
+    const renderCountdown = () => {
+      const left = Math.max(0, Math.ceil((p.expiresAt - Date.now()) / 1000));
+      const el = $('pairCountdown');
+      if (el) el.textContent = `可先切换网页批准，关闭弹窗不丢失进度（剩余 ${left}s）…`;
+      if (left <= 0) {
+        clearInterval(ui.pairingUiTimer);
+        syncPairingFromSw();
+      }
+    };
     box.innerHTML = `
-      <div>配对码（请在本机 <a href="${ui.endpoint}" target="_blank">${ui.endpoint}</a> 网页顶部点击「批准配对」）：</div>
-      <div class="pairing-code">${pending.code}</div>
-      <div class="hint">等待本机用户批准中（${Math.max(0, Math.ceil((pending.expiresAt - Date.now()) / 1000))}s 内有效）…</div>
+      <div>配对码（请在本机网页顶部点击「批准配对」）：</div>
+      <div class="pairing-code">${p.code}</div>
+      <div class="row" style="margin:6px 0">
+        <button id="openPairWebBtn" class="secondary small">打开本机审批页</button>
+        <button id="checkPairNowBtn" class="ghost small">检查批准结果</button>
+      </div>
+      <div id="pairCountdown" class="hint"></div>
     `;
+    renderCountdown();
+    ui.pairingUiTimer = setInterval(renderCountdown, 1000);
+    $('openPairWebBtn').addEventListener('click', () => {
+      if (Select.normalizeLoopbackEndpoint(ui.endpoint)) {
+        chrome.tabs.create({ url: ui.endpoint });
+      }
+    });
+    $('checkPairNowBtn').addEventListener('click', syncPairingFromSw);
     return;
   }
   box.innerHTML = `
@@ -143,50 +169,38 @@ function renderPairingBox(pending = null) {
   $('startPairBtn').addEventListener('click', startPairing);
 }
 
+function applyPairingState(pairing) {
+  if (!pairing) return;
+  ui.token = pairing.token || '';
+  ui.clientId = pairing.clientId || '';
+  ui.pendingPairing = pairing.pending || null;
+  renderPairingBox();
+  updateButtons();
+  if (pairing.justApproved) {
+    setStatus('配对成功！可以开始导入或录制', 'ok');
+  } else if (pairing.expired) {
+    setStatus('配对码已过期，请重新发起配对', 'err');
+  }
+}
+
 async function startPairing() {
-  clearInterval(ui.pairingTimer);
-  try {
-    const res = await fetch(`${ui.endpoint}/api/pairing/request`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ client_name: 'VideoClue Clipper' }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error?.message || `HTTP ${res.status}`);
-    const pending = {
-      challengeId: data.challenge_id,
-      code: data.code,
-      expiresAt: Date.now() + (Number(data.expires_in) || 180) * 1000,
-    };
-    renderPairingBox(pending);
-    ui.pairingTimer = setInterval(async () => {
-      if (Date.now() > pending.expiresAt) {
-        clearInterval(ui.pairingTimer);
-        renderPairingBox();
-        setStatus('配对码已过期，请重新发起配对', 'err');
-        return;
-      }
-      renderPairingBox(pending);
-      try {
-        const claimRes = await fetch(`${ui.endpoint}/api/pairing/claim`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ challenge_id: pending.challengeId }),
-        });
-        const claim = await claimRes.json().catch(() => ({}));
-        if (claim.status === 'approved' && claim.token) {
-          clearInterval(ui.pairingTimer);
-          ui.token = claim.token;
-          ui.clientId = claim.client_id || '';
-          await saveStorage();
-          renderPairingBox();
-          updateButtons();
-          setStatus('配对成功！可以开始导入或录制', 'ok');
-        }
-      } catch (_) { /* keep polling */ }
-    }, 1500);
-  } catch (err) {
-    setStatus(`发起配对失败：${err.message}`, 'err');
+  const resp = await chrome.runtime.sendMessage({
+    type: 'START_PAIRING',
+    endpoint: ui.endpoint,
+    clientName: 'VideoClue Clipper',
+  });
+  if (!resp || !resp.ok) {
+    setStatus(`发起配对失败：${resp?.error || '未知错误'}`, 'err');
+    return;
+  }
+  applyPairingState(resp.pairing);
+  setStatus('已生成 6 位配对码，可点击「打开本机审批页」批准，关闭本弹窗也不影响配对');
+}
+
+async function syncPairingFromSw() {
+  const resp = await chrome.runtime.sendMessage({ type: 'CHECK_PAIRING' }).catch(() => null);
+  if (resp?.ok && resp.pairing) {
+    applyPairingState(resp.pairing);
   }
 }
 
@@ -204,7 +218,7 @@ async function checkServer() {
   }
   ui.endpoint = normalized;
   $('endpoint').value = normalized;
-  await saveStorage();
+  await saveEndpointStorage();
 
   try {
     const res = await fetch(`${ui.endpoint}/api/pairing/status`);
@@ -219,7 +233,7 @@ async function checkServer() {
     renderAsrBadge();
     renderPairingBox();
     updateButtons();
-  } catch (err) {
+  } catch (_) {
     ui.connected = false;
     $('connBadge').className = 'badge bad';
     $('connBadge').textContent = '未连接';
@@ -230,7 +244,6 @@ async function checkServer() {
   }
 }
 
-/* Injected into the active tab to collect real DOM media elements without using og:site_name as author. */
 function collectPageMediaInTab() {
   const metaContent = (sel) => document.querySelector(sel)?.getAttribute('content')?.trim() || '';
   const title =
@@ -238,7 +251,6 @@ function collectPageMediaInTab() {
     metaContent('meta[name="title"]') ||
     document.title ||
     '';
-  // Never use og:site_name as author (that is site name like "抖音", not the creator).
   const author =
     metaContent('meta[name="author"]') ||
     metaContent('meta[property="article:author"]') ||
@@ -276,17 +288,29 @@ function collectPageMediaInTab() {
   };
 }
 
-async function probeActiveTab() {
+function renderCandidateMeta() {
+  const best = currentCandidate();
+  const bestLabel = best
+    ? `${best.tag.toUpperCase()} · ${best.playing ? '播放中' : '已暂停'} · ${best.duration ? fmtTime(best.duration) : '未知时长'} · ${/^https?:\/\//i.test(best.src) ? '直链' : (best.src?.startsWith('blob:') ? 'blob 流媒体' : '无直链')}`
+    : '未检测到媒体元素（仍可录制标签页音频）';
+  $('pageMeta').textContent = `平台：${ui.pageInfo?.platform || 'web'} · ${bestLabel}`;
+}
+
+async function probeActiveTab({ preserveSelection = false } = {}) {
+  const prevUrl = ui.pageInfo?.canonicalUrl || ui.pageInfo?.url || '';
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   ui.tab = tab || null;
   if (!tab || !tab.id || !/^https?:\/\//i.test(tab.url || '')) {
     ui.pageInfo = null;
+    ui.manualSelection = false;
+    ui.selectedCandidateKey = '';
+    ui.selectedCandidateIdx = 0;
     $('pageTitle').textContent = '当前标签页不是可采集网页';
     $('pageMeta').textContent = '';
     $('feedWarn').classList.add('hidden');
     $('candidateWrap').classList.add('hidden');
     updateButtons();
-    return null;
+    return { info: null, selectionMissing: false, pageChanged: false };
   }
 
   let raw = { url: tab.url, title: tab.title || '', author: '', viewport: { width: 1280, height: 720 }, candidates: [] };
@@ -296,12 +320,13 @@ async function probeActiveTab() {
       func: collectPageMediaInTab,
     });
     if (result) raw = result;
-  } catch (_) {
-    // Page script injection may be restricted on some origins; tabCapture still works.
-  }
+  } catch (_) { /* ignore when script injection blocked */ }
 
   const classified = Select.classifyPageUrl(raw.url || tab.url);
   const ranked = Select.rankCandidates(raw.candidates, raw.viewport);
+  const newUrl = classified.canonicalUrl || raw.url || tab.url;
+  const pageChanged = Boolean(preserveSelection && prevUrl && newUrl && prevUrl !== newUrl);
+
   ui.pageInfo = {
     url: raw.url || tab.url,
     canonicalUrl: classified.canonicalUrl,
@@ -312,15 +337,26 @@ async function probeActiveTab() {
     candidates: ranked.candidates,
     ambiguous: ranked.ambiguous,
   };
-  ui.selectedCandidateIdx = 0;
+
+  let selectionMissing = false;
+  if (pageChanged || !preserveSelection) {
+    ui.manualSelection = false;
+    ui.selectedCandidateIdx = 0;
+    ui.selectedCandidateKey = ranked.candidates[0]?.key || '';
+  } else {
+    const resolved = Select.resolveSelection(ranked.candidates, ui.selectedCandidateKey, ui.manualSelection);
+    if (resolved.missing) {
+      selectionMissing = true;
+      ui.manualSelection = false;
+      ui.selectedCandidateIdx = 0;
+      ui.selectedCandidateKey = ranked.candidates[0]?.key || '';
+    } else {
+      ui.selectedCandidateIdx = Math.max(0, resolved.index);
+      ui.selectedCandidateKey = resolved.selected?.key || '';
+    }
+  }
 
   $('pageTitle').textContent = ui.pageInfo.title || '(无标题)';
-  const best = currentCandidate();
-  const bestLabel = best
-    ? `${best.tag.toUpperCase()} · ${best.playing ? '播放中' : '已暂停'} · ${best.duration ? fmtTime(best.duration) : '未知时长'} · ${/^https?:\/\//i.test(best.src) ? '直链' : (best.src?.startsWith('blob:') ? 'blob 流媒体' : '无直链')}`
-    : '未检测到媒体元素（仍可录制标签页音频）';
-  $('pageMeta').textContent = `平台：${ui.pageInfo.platform} · ${bestLabel}`;
-
   const feedWarn = $('feedWarn');
   if (ui.pageInfo.isFeedPage) {
     feedWarn.textContent = '提示：当前是平台首页/信息流，不是单条视频详情页。为避免多条视频共用同一地址，导入时不会绑定首页链接；建议点进视频详情页再导入。';
@@ -339,137 +375,61 @@ async function probeActiveTab() {
       const kind = /^https?:\/\//i.test(c.src) ? '直链' : '流媒体';
       return `<option value="${idx}">#${idx + 1} [${state} · ${vis}] ${dur} (${kind})</option>`;
     }).join('');
-    sel.value = '0';
+    sel.value = String(ui.selectedCandidateIdx);
     candWrap.classList.remove('hidden');
   } else {
     candWrap.classList.add('hidden');
   }
 
+  renderCandidateMeta();
   updateButtons();
-  return ui.pageInfo;
+  return { info: ui.pageInfo, selectionMissing, pageChanged };
 }
 
-function guessExtFromUrlAndType(url, contentType) {
-  const ctype = (contentType || '').split(';')[0].trim().toLowerCase();
-  const map = {
-    'video/mp4': '.mp4', 'audio/mp4': '.m4a', 'audio/webm': '.webm', 'video/webm': '.webm',
-    'audio/mpeg': '.mp3', 'audio/wav': '.wav', 'audio/x-wav': '.wav', 'audio/ogg': '.ogg',
-    'audio/aac': '.aac', 'video/quicktime': '.mov',
-  };
-  if (map[ctype]) return map[ctype];
-  const m = /\.(mp4|m4a|webm|mp3|wav|ogg|opus|aac|mov|mkv)(?:$|[?#])/i.exec(url || '');
-  return m ? '.' + m[1].toLowerCase() : '.mp4';
-}
-
-/* Mode 1: Bounded direct-URL fetch (zero Base64 round-trip, HEAD pre-check, stream byte cap, AbortController). */
 async function startFastImport() {
-  const info = await probeActiveTab();
-  const cand = currentCandidate();
-  if (!info || !cand || !/^https?:\/\//i.test(cand.src || '')) {
-    setStatus('当前视频无直接可拉取的 HTTP 媒体地址（如 blob/MSE），请使用下方「录制当前标签页音频（播完后转写）」', 'err');
+  const { info, selectionMissing, pageChanged } = await probeActiveTab({ preserveSelection: true });
+  if (pageChanged) {
+    setStatus('页面已切换到新视频，请确认媒体选择后再点击导入', 'err');
     return;
   }
-
-  const maxBytes = Math.max(10, ui.maxUploadMb) * 1024 * 1024;
-  const ctrl = new AbortController();
-  ui.fastAbort = ctrl;
-  updateButtons();
-
-  try {
-    setStatus('正在预检媒体大小…');
-    try {
-      const headRes = await fetch(cand.src, { method: 'HEAD', signal: ctrl.signal });
-      const cl = Number(headRes.headers.get('Content-Length') || 0);
-      if (cl > maxBytes) {
-        throw new Error(`媒体大小 ${(cl / (1024 * 1024)).toFixed(1)} MB 超过上限 ${ui.maxUploadMb} MB，建议改用音频录制`);
-      }
-    } catch (e) {
-      if (e.name === 'AbortError' || /超过上限/.test(e.message)) throw e;
-      // HEAD may be disallowed by CDN; continue with streaming byte guard.
-    }
-
-    setStatus('正在拉取直链媒体…');
-    const mediaRes = await fetch(cand.src, { signal: ctrl.signal });
-    if (!mediaRes.ok) {
-      throw new Error(`直链拉取返回 HTTP ${mediaRes.status}（受平台防盗链保护），请改用「录制当前标签页音频（播完后转写）」`);
-    }
-    const contentType = mediaRes.headers.get('Content-Type') || 'video/mp4';
-    const declaredLen = Number(mediaRes.headers.get('Content-Length') || 0);
-    if (declaredLen > maxBytes) {
-      throw new Error(`媒体大小 ${(declaredLen / (1024 * 1024)).toFixed(1)} MB 超过上限 ${ui.maxUploadMb} MB`);
-    }
-
-    const parts = [];
-    let received = 0;
-    if (mediaRes.body && mediaRes.body.getReader) {
-      const reader = mediaRes.body.getReader();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        received += value.byteLength;
-        if (received > maxBytes) {
-          ctrl.abort();
-          throw new Error(`媒体体积超过上限 ${ui.maxUploadMb} MB，已中止下载`);
-        }
-        parts.push(value);
-        const mb = (received / (1024 * 1024)).toFixed(1);
-        setStatus(`正在拉取直链媒体（${mb} MB）…`);
-      }
-    } else {
-      const buf = await mediaRes.arrayBuffer();
-      if (buf.byteLength > maxBytes) throw new Error(`媒体体积超过上限 ${ui.maxUploadMb} MB`);
-      parts.push(buf);
-      received = buf.byteLength;
-    }
-
-    const blob = new Blob(parts, { type: contentType });
-    setStatus(`正在上传 ${(received / (1024 * 1024)).toFixed(2)} MB 到本机 VideoClue…`);
-    const uploadRes = await fetch(`${ui.endpoint}/api/ingest/upload`, {
-      method: 'POST',
-      signal: ctrl.signal,
-      headers: {
-        'Content-Type': contentType,
-        'X-VideoClue-Token': ui.token,
-        'X-Video-Url': encodeURIComponent(info.canonicalUrl || ''),
-        'X-Video-Title': encodeURIComponent(info.title || ''),
-        'X-Video-Author': encodeURIComponent(info.author || ''),
-        'X-Video-Platform': info.platform || 'web',
-        'X-Ingest-Method': 'browser_fast_import',
-        'X-Media-Ext': guessExtFromUrlAndType(cand.src, contentType),
-        'X-Expected-Duration': String(cand.duration || 0),
-        'X-Clip-Start': '0',
-      },
-      body: blob,
-    });
-    const data = await uploadRes.json().catch(() => ({}));
-    if (uploadRes.status === 401) {
-      ui.token = '';
-      await saveStorage();
-      renderPairingBox();
-      throw new Error('配对凭证已失效或被撤销，请重新配对');
-    }
-    if (!uploadRes.ok) throw new Error(data.error?.message || `HTTP ${uploadRes.status}`);
-
-    ui.activeJobId = data.job_id || '';
-    setStatus(`已提交转写任务（${ui.activeJobId}），等待本机完成…`);
-    startJobPoll(ui.activeJobId);
-  } catch (err) {
-    if (err.name === 'AbortError') {
-      setStatus('已取消快速导入');
-    } else if (err instanceof TypeError) {
-      setStatus('直链受页面跨域策略限制，请点击下方「录制当前标签页音频（播完后转写）」', 'err');
-    } else {
-      setStatus(err.message, 'err');
-    }
-  } finally {
-    ui.fastAbort = null;
-    updateButtons();
+  if (selectionMissing) {
+    setStatus('之前手动选择的媒体已不在当前页面，请重新选择后再导入', 'err');
+    return;
   }
+  const cand = currentCandidate();
+  if (!info || !cand || !/^https?:\/\//i.test(cand.src || '')) {
+    setStatus('当前视频无直接可拉取的 HTTP 媒体地址（如 blob/MSE），请改用「录制当前标签页音频（播完后转写）」', 'err');
+    return;
+  }
+  const resp = await chrome.runtime.sendMessage({
+    type: 'START_FAST_IMPORT',
+    endpoint: ui.endpoint,
+    token: ui.token,
+    mediaSrc: cand.src,
+    sourceUrl: info.canonicalUrl || '',
+    title: info.title || '',
+    author: info.author || '',
+    platform: info.platform || 'web',
+    expectedDuration: cand.duration || 0,
+    maxUploadMb: ui.maxUploadMb,
+  });
+  if (!resp || !resp.ok) {
+    setStatus(`启动快速导入失败：${resp?.error || '未知错误'}`, 'err');
+    return;
+  }
+  applySwState(resp.state);
 }
 
-/* Mode 2: Persistent background tab audio recording via Service Worker + Offscreen Document. */
 async function startTabCapture() {
-  const info = await probeActiveTab();
+  const { info, selectionMissing, pageChanged } = await probeActiveTab({ preserveSelection: true });
+  if (pageChanged) {
+    setStatus('页面已切换到新视频，请确认后再开始录制', 'err');
+    return;
+  }
+  if (selectionMissing) {
+    setStatus('之前手动选择的媒体已不在当前页面，请重新选择后再录制', 'err');
+    return;
+  }
   if (!ui.tab || !ui.tab.id) {
     setStatus('未找到当前标签页', 'err');
     return;
@@ -525,20 +485,24 @@ function startJobPoll(jobId) {
           const segs = job.result?.segments ?? '';
           setStatus(`转写完成（${job.status}${segs ? ` · ${segs} 段字幕` : ''}），已加入本机知识库`, 'ok');
         } else if (job.status === 'CANCELLED') {
-          setStatus('转写任务已取消');
+          setStatus('转写任务已确认取消，未写入知识库');
         } else {
-          setStatus(`转写结束：${job.status} · ${job.error || job.message || ''}`, 'err');
+          setStatus(`转写结束：${job.status} · ${job.error?.message || job.error || job.message || ''}`, 'err');
         }
         ui.activeJobId = '';
+        if (ui.swState && ui.swState.jobId === jobId) {
+          ui.swState = { ...ui.swState, phase: job.status === 'CANCELLED' ? 'cancelled' : 'done' };
+        }
         updateButtons();
       } else {
-        setStatus(`本机转写中：${job.stage || job.status}${job.message ? ' · ' + job.message : ''}`);
+        const prefix = ui.swState?.phase === 'cancelling' ? '正在取消转写任务，等待本机确认' : '本机转写中';
+        setStatus(`${prefix}：${job.stage || job.status}${job.message ? ' · ' + job.message : ''}`);
       }
     } catch (err) {
       clearInterval(ui.jobTimer);
       setStatus(`查询任务状态失败：${err.message}`, 'err');
     }
-  }, 1500);
+  }, 1200);
 }
 
 function applySwState(state) {
@@ -547,13 +511,13 @@ function applySwState(state) {
     updateButtons();
     return;
   }
-  if (state.phase === 'recording' || state.phase === 'uploading') {
-    setStatus(state.message || '后台录制中…');
-  } else if (state.phase === 'processing' && state.jobId) {
-    setStatus(state.message || '已提交转写，等待完成…');
+  if (state.phase === 'downloading' || state.phase === 'recording' || state.phase === 'uploading') {
+    setStatus(state.message || '后台处理中…');
+  } else if ((state.phase === 'processing' || state.phase === 'cancelling') && state.jobId) {
+    setStatus(state.message || '等待本机转写完成…');
     if (ui.activeJobId !== state.jobId) startJobPoll(state.jobId);
   } else if (state.phase === 'error') {
-    setStatus(state.error || '录制或上传失败', 'err');
+    setStatus(state.error || '导入或录制失败', 'err');
   } else if (state.phase === 'cancelled') {
     setStatus(state.message || '已取消');
   }
@@ -561,19 +525,27 @@ function applySwState(state) {
 }
 
 chrome.runtime.onMessage.addListener((msg) => {
-  if (msg && msg.type === 'STATE_UPDATED') {
-    applySwState(msg.state);
-  }
+  if (!msg) return;
+  if (msg.type === 'STATE_UPDATED') applySwState(msg.state);
+  if (msg.type === 'PAIRING_UPDATED') applyPairingState(msg.pairing);
 });
 
 $('saveEndpoint').addEventListener('click', checkServer);
-$('reprobeBtn').addEventListener('click', probeActiveTab);
+$('reprobeBtn').addEventListener('click', () => probeActiveTab({ preserveSelection: false }));
 $('candidateSelect').addEventListener('change', (e) => {
-  ui.selectedCandidateIdx = Number(e.target.value) || 0;
+  const idx = Number(e.target.value) || 0;
+  const cand = ui.pageInfo?.candidates?.[idx];
+  ui.selectedCandidateIdx = idx;
+  ui.selectedCandidateKey = cand?.key || '';
+  ui.manualSelection = Boolean(cand);
+  renderCandidateMeta();
   updateButtons();
 });
 $('fastImportBtn').addEventListener('click', startFastImport);
-$('cancelFastBtn').addEventListener('click', () => ui.fastAbort?.abort());
+$('cancelFastBtn').addEventListener('click', async () => {
+  const resp = await chrome.runtime.sendMessage({ type: 'CANCEL_FAST_IMPORT' });
+  if (resp?.state) applySwState(resp.state);
+});
 $('startCaptureBtn').addEventListener('click', startTabCapture);
 $('stopCaptureBtn').addEventListener('click', stopTabCapture);
 $('cancelCaptureBtn').addEventListener('click', cancelTabCapture);
@@ -585,10 +557,12 @@ $('cancelJobBtn').addEventListener('click', async () => {
     jobId: ui.activeJobId,
   });
   if (resp?.ok) {
-    clearInterval(ui.jobTimer);
-    ui.activeJobId = '';
-    setStatus('已发送取消信号');
-    updateButtons();
+    applySwState(resp.state);
+    if (resp.state?.phase === 'cancelled') {
+      clearInterval(ui.jobTimer);
+      ui.activeJobId = '';
+      updateButtons();
+    }
   } else {
     setStatus(`取消失败：${resp?.error || '未知错误'}`, 'err');
   }
@@ -602,7 +576,8 @@ $('openWebBtn').addEventListener('click', () => {
 (async function init() {
   await loadStorage();
   await checkServer();
-  await probeActiveTab();
+  await syncPairingFromSw();
+  await probeActiveTab({ preserveSelection: false });
   const resp = await chrome.runtime.sendMessage({ type: 'GET_STATE' }).catch(() => null);
   if (resp?.ok && resp.state) applySwState(resp.state);
 })();
