@@ -165,8 +165,9 @@ class DiscoveryAndBatchTests(unittest.TestCase):
                         return ParsedSource([VideoRef("bilibili", vid, url, vid)])
 
                     def fetch_subtitle(self, video):
-                        started.set()
-                        proceed.wait(timeout=3)
+                        if video.video_id == "BV1cancel0002":
+                            started.set()
+                            proceed.wait(timeout=3)
                         return [Segment(0, 2, "字幕")], "zh"
 
                 with patch("vs_core.pipeline.resolve", return_value=SlowAdapter()):
@@ -326,7 +327,7 @@ class DiscoveryAndBatchTests(unittest.TestCase):
             # Legacy av key in DB must not duplicate into a second BV row
             svc.store.save_transcript(
                 VideoRef("bilibili", "av99999", "https://www.bilibili.com/video/av99999?p=1", "旧视频", duration=100.0),
-                [Segment(0, 5, "旧字幕")], "platform", "zh",
+                [Segment(0, 95, "旧字幕")], "platform", "zh",
             )
             av_view = {
                 "bvid": "BV1legacy001", "title": "旧视频", "duration": 100, "cid": 333,

@@ -137,8 +137,7 @@ def _db_lock(path: Path) -> threading.RLock:
 
 INCOMPLETE_QUALITIES = ("suspected_partial", "partial_recording")
 _COMPLETE_TRANSCRIPT_FILTER = (
-    "NOT (COALESCE(quality, '') = 'partial_recording' "
-    "OR (COALESCE(quality, '') = 'suspected_partial' AND COALESCE(ingest_method, '') = 'browser_audio'))"
+    "COALESCE(quality, '') NOT IN ('suspected_partial', 'partial_recording')"
 )
 
 
@@ -300,7 +299,8 @@ class Store:
         with self._connect() as conn:
             # Serialize the quality comparison and replacement across processes.
             conn.execute("BEGIN IMMEDIATE")
-            old = conn.execute("SELECT duration,coverage,quality FROM videos WHERE key=?", (video.key,)).fetchone()
+            old = conn.execute("SELECT duration,coverage,quality,audio_duration FROM videos WHERE key=?",
+                               (video.key,)).fetchone()
             # Unknown durations used to be filled from the last cue, not the media.
             known_duration = old and old["coverage"] is not None and video.platform != "local"
             old_expected = float(old["duration"] or 0.0) if (known_duration and not force) else 0.0
@@ -328,13 +328,33 @@ class Store:
                 quality = "suspected_partial"
             else:
                 quality = "complete"
-            if expected and measured < expected * 0.70 and old and not force:
-                previous = conn.execute("SELECT MAX(end) FROM segments WHERE video_key=?",
-                                        (video.key,)).fetchone()[0]
-                if old["quality"] not in INCOMPLETE_QUALITIES and previous and previous >= 0.85 * expected:
-                    raise ValidationError("Shorter transcript rejected. Use force to replace it.",
-                                          reason="previous_transcript_kept", coverage=coverage,
-                                          quality=quality, stage="store")
+            if old and not force:
+                old_quality = old["quality"] or ""
+                if old_quality == "complete" and quality in INCOMPLETE_QUALITIES:
+                    raise ValidationError(
+                        "Incomplete or partial transcript cannot replace an existing complete transcript. "
+                        "Use force to replace it.",
+                        reason="previous_transcript_kept", coverage=coverage,
+                        quality=quality, stage="store",
+                    )
+                if expected and measured < expected * 0.70 and old_quality not in INCOMPLETE_QUALITIES:
+                    previous = conn.execute("SELECT MAX(end) FROM segments WHERE video_key=?",
+                                            (video.key,)).fetchone()[0]
+                    if previous and previous >= 0.85 * expected:
+                        raise ValidationError("Shorter transcript rejected. Use force to replace it.",
+                                              reason="previous_transcript_kept", coverage=coverage,
+                                              quality=quality, stage="store")
+                if old_quality in INCOMPLETE_QUALITIES and quality in INCOMPLETE_QUALITIES:
+                    prev_max = conn.execute("SELECT MAX(end) FROM segments WHERE video_key=?",
+                                            (video.key,)).fetchone()[0]
+                    old_measured = float(old["audio_duration"] or prev_max or 0.0)
+                    if old_measured > 0 and measured < old_measured * 0.90:
+                        raise ValidationError(
+                            "Shorter partial transcript rejected in favor of fuller existing recording. "
+                            "Use force to replace it.",
+                            reason="previous_transcript_kept", coverage=coverage,
+                            quality=quality, stage="store",
+                        )
             self._upsert_video(conn, video, source, language)
             conn.execute("DELETE FROM media_cache WHERE video_key=?", (video.key,))
             if media_signature and segments:

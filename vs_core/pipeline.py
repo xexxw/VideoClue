@@ -46,6 +46,17 @@ class _JobCancelled(Exception):
     """Internal cooperative cancellation signal for background jobs."""
 
 
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _probe_media_duration(ffmpeg_bin: str, path: Path) -> float | None:
     """Best-effort media duration probe for WAV (stdlib) and MP4/WebM/M4A (ffprobe)."""
     if path.suffix.lower() == ".wav":
@@ -574,6 +585,7 @@ class VideoSeekService:
         errors: list[dict] = []
         skipped: list[dict] = []
         for video in videos:
+            self._check_cancelled()
             if not force and self.store.has_complete_transcript(video.key):
                 skipped.append({"key": video.key, "title": video.title, "reason": "already ingested"})
                 continue
@@ -610,7 +622,9 @@ class VideoSeekService:
         engine_name = None
         audio_duration = None
         try:
+            self._check_cancelled()
             segments, language = adapter.fetch_subtitle(video)
+            self._check_cancelled()
             if not segments:
                 raise ASRError("platform returned empty subtitles", key=video.key)
             self._emit(job_id, video.key, "SUBTITLE", "READY", f"{len(segments)} cues")
@@ -627,6 +641,7 @@ class VideoSeekService:
             self._emit(job_id, video.key, "ASR", "READY", engine_name)
         if not segments:
             raise ASRError("no transcript produced", key=video.key)
+        self._check_cancelled()
 
         count = self.store.save_transcript(video, segments, source, language, force=force,
                                            audio_duration=audio_duration)
@@ -718,7 +733,9 @@ class VideoSeekService:
                 )
             else:
                 plat_clean = re.sub(r"[^a-z0-9_-]", "", (platform or "web").strip().lower()) or "web"
-                vid = f"url-{hashlib.sha256(clean_source.encode('utf-8')).hexdigest()[:20]}"
+                page_hash = hashlib.sha256(clean_source.encode("utf-8")).hexdigest()[:8]
+                media_hash = _file_sha256(file)[:16]
+                vid = f"web-{page_hash}-{media_hash}"
                 video = VideoRef(
                     plat_clean, vid, clean_source, title or file.stem,
                     duration=expected_dur,

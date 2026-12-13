@@ -1,5 +1,7 @@
 import json
 import os
+import shutil
+import subprocess
 import threading
 import time
 import unittest
@@ -558,3 +560,188 @@ class MobileShareTests(unittest.TestCase):
             self.assertIsNotNone(st)
             self.assertEqual(st["status"], "CANCELLED")
             self.assertFalse(svc.store.has_transcript("douyin:999000111"))
+
+    def test_round3_major1_same_generic_page_distinct_media_do_not_collide_but_same_media_dedups(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, service_env(tmp)):
+            svc = VideoSeekService()
+            wav9 = Path(tmp) / "media_b_9s.wav"
+            wav3 = Path(tmp) / "media_a_3s.wav"
+            wav9_copy = Path(tmp) / "media_b_9s_reupload.wav"
+            with wave.open(str(wav9), "wb") as handle:
+                handle.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                handle.writeframes(b"\x01\x00" * 16000 * 9)
+            with wave.open(str(wav3), "wb") as handle:
+                handle.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                handle.writeframes(b"\x02\x00" * 16000 * 3)
+            wav9_copy.write_bytes(wav9.read_bytes())
+
+            class FakeEngine:
+                name = "qwen-mlx"
+
+                def transcribe(self, w, lang):
+                    n = Path(w).name
+                    if "3s" in n:
+                        return [Segment(0.0, 3.0, "这是媒体A的三秒内容")]
+                    return [Segment(0.0, 9.0, "这是媒体B的九秒内容")]
+
+            page_url = "http://127.0.0.1:18080/course/lesson.html"
+            with patch("vs_core.pipeline.select_engine", return_value=FakeEngine()), \
+                    patch("vs_core.pipeline.normalize_audio", side_effect=lambda s, src, dst: src):
+                rb = svc.import_media(wav9, title="课程页", source_url=page_url, ingest_method="browser_fast_import", persist_local_path=False)
+                ra = svc.import_media(wav3, title="课程页", source_url=page_url, ingest_method="browser_fast_import", persist_local_path=False)
+                rb2 = svc.import_media(wav9_copy, title="课程页", source_url=page_url, ingest_method="browser_fast_import", persist_local_path=False)
+
+            self.assertNotEqual(rb["key"], ra["key"])
+            self.assertFalse(rb["cached"])
+            self.assertFalse(ra["cached"])
+            self.assertAlmostEqual(ra["duration"], 3.0, delta=0.2)
+            self.assertEqual(svc.store.get_segments(ra["key"])[0].text, "这是媒体A的三秒内容")
+            self.assertEqual(svc.store.get_segments(rb["key"])[0].text, "这是媒体B的九秒内容")
+            self.assertEqual(svc.store.get_video(ra["key"])["url"], page_url)
+            self.assertEqual(svc.store.get_video(rb["key"])["url"], page_url)
+            # Re-uploading identical media B from a different temp path still hits cache/dedup!
+            self.assertEqual(rb2["key"], rb["key"])
+            self.assertTrue(rb2["cached"])
+
+    def test_round3_major2_partial_recording_9s_cannot_overwrite_10s_or_12s_complete_transcript(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, service_env(tmp)):
+            svc = VideoSeekService()
+            wav10 = Path(tmp) / "full10s.wav"
+            wav12 = Path(tmp) / "full12s.wav"
+            wav9 = Path(tmp) / "rec9s.wav"
+            for path, secs in ((wav10, 10), (wav12, 12), (wav9, 9)):
+                with wave.open(str(path), "wb") as handle:
+                    handle.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                    handle.writeframes(b"\x00\x00" * 16000 * secs)
+
+            class FakeEngine:
+                name = "qwen-mlx"
+
+                def transcribe(self, w, lang):
+                    n = Path(w).name
+                    secs = 12.0 if "12s" in n else (10.0 if "10s" in n else 9.0)
+                    return [Segment(0.0, secs, f"v-{lang}-{secs}")]
+
+            with patch("vs_core.pipeline.select_engine", return_value=FakeEngine()), \
+                    patch("vs_core.pipeline.normalize_audio", side_effect=lambda s, src, dst: src):
+                # Case 1: 10s complete zh cannot be overwritten by 9s browser_audio en without force
+                url10 = "https://www.douyin.com/video/30000010"
+                r10 = svc.import_media(wav10, title="十秒完整", source_url=url10, language="zh", expected_duration=10.0)
+                self.assertEqual(r10["quality"], "complete")
+                with self.assertRaises(ValidationError) as ctx10:
+                    svc.import_media(
+                        wav9, title="十秒完整", source_url=url10, language="en",
+                        ingest_method="browser_audio", expected_duration=10.0, force=False,
+                    )
+                self.assertEqual(ctx10.exception.context.get("reason"), "previous_transcript_kept")
+                self.assertIn("v-zh-10.0", svc.store.get_segments("douyin:30000010")[0].text)
+
+                # Case 2: 12s complete zh cannot be overwritten by 9s browser_audio en without force
+                url12 = "https://www.douyin.com/video/30000012"
+                r12 = svc.import_media(wav12, title="十二秒完整", source_url=url12, language="zh", expected_duration=12.0)
+                self.assertEqual(r12["quality"], "complete")
+                with self.assertRaises(ValidationError) as ctx12:
+                    svc.import_media(
+                        wav9, title="十二秒完整", source_url=url12, language="en",
+                        ingest_method="browser_audio", expected_duration=12.0, force=False,
+                    )
+                self.assertEqual(ctx12.exception.context.get("reason"), "previous_transcript_kept")
+                self.assertIn("v-zh-12.0", svc.store.get_segments("douyin:30000012")[0].text)
+
+    def test_round3_major3_suspected_partial_file_is_not_complete_and_not_skipped(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, service_env(tmp)):
+            svc = VideoSeekService()
+            wav2 = Path(tmp) / "short2s.wav"
+            with wave.open(str(wav2), "wb") as handle:
+                handle.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                handle.writeframes(b"\x00\x00" * 16000 * 2)
+
+            class FakeEngine:
+                name = "qwen-mlx"
+
+                def transcribe(self, w, lang):
+                    return [Segment(0.0, 2.0, "只有前两秒")]
+
+            url = "https://www.douyin.com/video/40000012"
+            with patch("vs_core.pipeline.select_engine", return_value=FakeEngine()), \
+                    patch("vs_core.pipeline.normalize_audio", side_effect=lambda s, src, dst: src):
+                r = svc.import_media(wav2, title="残缺文件", source_url=url, ingest_method="file", expected_duration=12.0)
+
+            self.assertEqual(r["quality"], "suspected_partial")
+            self.assertFalse(svc.store.has_complete_transcript("douyin:40000012"))
+            self.assertNotIn(url, svc.store.ingested_urls([url]))
+            self.assertNotIn("douyin:40000012", svc.store.existing_keys(["douyin:40000012"]))
+
+            class FullAdapter:
+                name = "generic"
+
+                def parse(self, u):
+                    v = VideoRef("douyin", "40000012", u, "完整原视频", duration=12.0)
+                    return SimpleNamespace(videos=[v], collection_id="", collection_title="", total=1, selected=v)
+
+                def fetch_subtitle(self, v):
+                    return ([Segment(0.0, 11.5, "完整十二秒字幕")], "zh")
+
+            with patch("vs_core.pipeline.resolve", return_value=FullAdapter()):
+                res = svc.process_url(url)
+            self.assertEqual(len(res["skipped"]), 0)
+            self.assertEqual(len(res["processed"]), 1)
+            self.assertEqual(res["processed"][0]["quality"], "complete")
+            self.assertTrue(svc.store.has_complete_transcript("douyin:40000012"))
+
+    def test_round3_major4_cancel_process_url_async_mid_fetch_subtitle_never_writes_db(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, service_env(tmp)):
+            svc = VideoSeekService()
+            entered = threading.Event()
+            release = threading.Event()
+
+            class BlockingSubtitleAdapter:
+                name = "bilibili"
+
+                def parse(self, u):
+                    v = VideoRef("bilibili", "BV1subcancel1", u, "字幕取消测试", duration=60.0)
+                    return SimpleNamespace(videos=[v], collection_id="", collection_title="", total=1, selected=v)
+
+                def fetch_subtitle(self, v):
+                    entered.set()
+                    release.wait(timeout=5.0)
+                    return ([Segment(0.0, 58.0, "取消后不应入库的平台字幕")], "zh")
+
+            url = "https://www.bilibili.com/video/BV1subcancel1"
+            with patch("vs_core.pipeline.resolve", return_value=BlockingSubtitleAdapter()):
+                job_id = svc.process_url_async(url)
+                self.assertTrue(entered.wait(timeout=5.0))
+                cancel_resp = svc.cancel_job(job_id)
+                self.assertTrue(cancel_resp["cancelling"])
+                release.set()
+                st = None
+                for _ in range(100):
+                    st = svc.get_job_result(job_id)
+                    if st and st["status"] != "PROCESSING":
+                        break
+                    time.sleep(0.02)
+
+            self.assertIsNotNone(st)
+            self.assertEqual(st["status"], "CANCELLED")
+            self.assertFalse(svc.store.has_transcript("bilibili:BV1subcancel1"))
+
+    def test_extension_js_syntax_and_lifecycle_suite(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        root = Path(__file__).resolve().parent.parent
+        js_files = [
+            root / "extensions/videoclue-clipper/media_select.js",
+            root / "extensions/videoclue-clipper/background.js",
+            root / "extensions/videoclue-clipper/offscreen.js",
+            root / "extensions/videoclue-clipper/popup.js",
+            root / "web/app.js",
+        ]
+        for js in js_files:
+            chk = subprocess.run([node, "--check", str(js)], capture_output=True, text=True, check=False)
+            self.assertEqual(chk.returncode, 0, f"syntax check failed for {js}: {chk.stderr}")
+        run = subprocess.run(
+            [node, str(root / "tests/extension_lifecycle.js")],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(run.returncode, 0, f"extension lifecycle test failed: {run.stderr}\n{run.stdout}")
