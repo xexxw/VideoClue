@@ -141,7 +141,7 @@ TOOLS.extend([
            "force": {"type": "boolean"}}, ["kind"]),
     _tool("get_job", "Poll a background job started by this connector (includes persisted progress/results).",
           {"job_id": _STRING}, ["job_id"]),
-    _tool("cancel_job", "Request cooperative cancellation of a running background batch job.",
+    _tool("cancel_job", "Request cancellation of an import or transcription. Poll get_job for the final status.",
           {"job_id": _STRING}, ["job_id"]),
     _tool("discover_videos", "Fetch lightweight candidate video metadata from a Bilibili UP space, YouTube channel, "
           "playlist or collection without downloading media. Use this first for Agent-assisted semantic filtering.",

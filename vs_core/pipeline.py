@@ -576,10 +576,10 @@ class VideoSeekService:
             )
             fresh = set(self.store.new_items(collection_id, [v.key for v in videos]))
             if not force:
-                videos = [
-                    v for v in parsed.videos
-                    if v.key in fresh or not self.store.has_complete_transcript(v.key)
-                ]
+                # Bulk-check previously seen items. Keep fresh items in the loop
+                # so already-ingested videos still appear in the skipped report.
+                complete = self.store.existing_keys([v.key for v in videos if v.key not in fresh])
+                videos = [v for v in videos if v.key not in complete]
 
         processed: list[dict] = []
         errors: list[dict] = []
@@ -751,8 +751,6 @@ class VideoSeekService:
                 author=author.strip(), local_path=local_ref, ingest_method=method,
             )
 
-        incoming_dur = _probe_media_duration(self.settings.ffmpeg_bin, file)
-
         engine = select_engine(self.settings, language)
         settings = self.settings
         options = {
@@ -773,17 +771,18 @@ class VideoSeekService:
         with _ASR_LOCK:
             self._check_cancelled()
             cached = None if force else self.store.cached_media(video.key, signature)
-            if cached:
-                cached_incomplete = cached.get("quality") in INCOMPLETE_QUALITIES
+            if (cached and cached["quality"] not in INCOMPLETE_QUALITIES
+                    and not (cached["ingest_method"] == "browser_audio" and method != "browser_audio")):
+                # New files are measured after normalization. Probe only before cache reuse.
+                incoming_dur = _probe_media_duration(settings.ffmpeg_bin, file)
                 cached_dur = float(cached.get("audio_duration") or cached.get("duration") or 0.0)
-                upgrading_recording = cached.get("ingest_method") == "browser_audio" and method != "browser_audio"
                 incoming_longer = (
                     (incoming_dur is not None and cached_dur > 0
                      and incoming_dur > cached_dur * 1.05 and incoming_dur - cached_dur >= 0.5)
                     or (expected_dur > 0 and cached_dur > 0
                         and expected_dur > cached_dur * 1.05 and expected_dur - cached_dur >= 0.5)
                 )
-                if not cached_incomplete and not upgrading_recording and not incoming_longer:
+                if not incoming_longer:
                     dur_matches = (
                         cached_dur <= 0 or incoming_dur is None
                         or abs(incoming_dur - cached_dur) <= max(2.0, cached_dur * 0.10)

@@ -259,6 +259,12 @@ class MobileShareTests(unittest.TestCase):
             thread.start()
             base = f"http://127.0.0.1:{port}"
             try:
+                with patch.object(svc, "capabilities", side_effect=AssertionError("unexpected ASR probe")):
+                    with urllib.request.urlopen(base + "/api/pairing/status?brief=1", timeout=5) as response:
+                        brief = json.load(response)
+                    self.assertIn("pending", brief)
+                    self.assertNotIn("asr_engine", brief)
+
                 def post_json(path: str, payload: dict, extra_headers: dict | None = None):
                     raw = json.dumps(payload).encode("utf-8")
                     hdrs = {"Content-Type": "application/json", "Content-Length": str(len(raw))}
@@ -587,9 +593,11 @@ class MobileShareTests(unittest.TestCase):
             page_url = "http://127.0.0.1:18080/course/lesson.html"
             with patch("vs_core.pipeline.select_engine", return_value=FakeEngine()), \
                     patch("vs_core.pipeline.normalize_audio", side_effect=lambda s, src, dst: src):
-                rb = svc.import_media(wav9, title="课程页", source_url=page_url, ingest_method="browser_fast_import", persist_local_path=False)
-                ra = svc.import_media(wav3, title="课程页", source_url=page_url, ingest_method="browser_fast_import", persist_local_path=False)
-                rb2 = svc.import_media(wav9_copy, title="课程页", source_url=page_url, ingest_method="browser_fast_import", persist_local_path=False)
+                with patch("vs_core.pipeline._probe_media_duration", return_value=9.0) as probe:
+                    rb = svc.import_media(wav9, title="课程页", source_url=page_url, ingest_method="browser_fast_import", persist_local_path=False)
+                    ra = svc.import_media(wav3, title="课程页", source_url=page_url, ingest_method="browser_fast_import", persist_local_path=False)
+                    rb2 = svc.import_media(wav9_copy, title="课程页", source_url=page_url, ingest_method="browser_fast_import", persist_local_path=False)
+                    probe.assert_called_once_with(svc.settings.ffmpeg_bin, wav9_copy.resolve())
 
             self.assertNotEqual(rb["key"], ra["key"])
             self.assertFalse(rb["cached"])
@@ -725,6 +733,29 @@ class MobileShareTests(unittest.TestCase):
             self.assertEqual(st["status"], "CANCELLED")
             self.assertFalse(svc.store.has_transcript("bilibili:BV1subcancel1"))
 
+    def test_repeat_collection_bulk_check_retries_partial_and_preserves_skips(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, service_env(tmp)):
+            svc = VideoSeekService()
+            videos = [VideoRef("youtube", str(i), f"https://example.org/{i}", str(i), duration=10)
+                      for i in range(3)]
+            for v in videos:
+                svc.store.save_transcript(v, [Segment(0, 2 if v is videos[1] else 10, "old")], "platform")
+            svc.store.register_collection("abc", "youtube", "Course", "https://example.org", 3)
+            svc.store.new_items("abc", [v.key for v in videos[:2]])
+            with patch("vs_core.pipeline.resolve") as resolve:
+                adapter = resolve.return_value
+                adapter.name = "youtube"
+                adapter.parse.return_value = SimpleNamespace(videos=videos, collection_id="abc",
+                                                              collection_title="Course", total=3)
+                adapter.fetch_subtitle.return_value = ([Segment(0, 10, "full")], "zh")
+                result = svc.process_url("https://example.org")
+                self.assertEqual([v["key"] for v in result["processed"]], [videos[1].key])
+                self.assertEqual([v["key"] for v in result["skipped"]], [videos[2].key])
+                with patch.object(svc.store, "has_complete_transcript", side_effect=AssertionError):
+                    again = svc.process_url("https://example.org")
+                    self.assertFalse(again["processed"] or again["errors"] or again["skipped"])
+                self.assertEqual(len(svc.process_url("https://example.org", force=True)["processed"]), 3)
+
     def test_extension_js_syntax_and_lifecycle_suite(self):
         node = shutil.which("node")
         if not node:
@@ -745,3 +776,64 @@ class MobileShareTests(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(run.returncode, 0, f"extension lifecycle test failed: {run.stderr}\n{run.stdout}")
+
+    def test_short_media_overwrite_guard_matrix(self):
+        """Positive + negative matrix for bounded-tolerance short-media overwrite protection."""
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, service_env(tmp)):
+            svc = VideoSeekService()
+
+            # 1. Shorter normal file over complete transcript must be rejected without force:
+            #    12s->9s, 10s->9s, 100s->85s, 3600s->3240s (60m -> 54m)
+            for idx, (orig_dur, new_dur) in enumerate([(12.0, 9.0), (10.0, 9.0), (100.0, 85.0), (3600.0, 3240.0)]):
+                vid = f"shortguard{idx}"
+                ref = VideoRef("douyin", vid, f"https://www.douyin.com/video/{vid}", f"视频{idx}", duration=orig_dur, ingest_method="file")
+                svc.store.save_transcript(ref, [Segment(0.0, orig_dur, f"完整稿-{orig_dur}")], "asr", "zh", audio_duration=orig_dur)
+                self.assertEqual(svc.store.get_video(ref.key)["quality"], "complete")
+
+                shorter_ref = VideoRef("douyin", vid, ref.url, ref.title, duration=new_dur, ingest_method="file")
+                with self.assertRaises(ValidationError, msg=f"expected {orig_dur}s->{new_dur}s to be rejected") as ctx:
+                    svc.store.save_transcript(shorter_ref, [Segment(0.0, new_dur, "短稿")], "asr", "en", audio_duration=new_dur, force=False)
+                self.assertEqual(ctx.exception.context.get("reason"), "previous_transcript_kept")
+                self.assertEqual(svc.store.get_segments(ref.key)[0].text, f"完整稿-{orig_dur}")
+
+            # 2. Existing 12s platform subtitle (audio_duration=None) must reject 9s media without force
+            plat_ref = VideoRef("bilibili", "BV1platguard1", "https://www.bilibili.com/video/BV1platguard1", "平台完整", duration=12.0)
+            svc.store.save_transcript(plat_ref, [Segment(0.0, 11.8, "平台完整字幕")], "platform", "zh", audio_duration=None)
+            self.assertEqual(svc.store.get_video(plat_ref.key)["quality"], "complete")
+            with self.assertRaises(ValidationError) as plat_ctx:
+                svc.store.save_transcript(
+                    VideoRef("bilibili", "BV1platguard1", plat_ref.url, plat_ref.title, duration=9.0, ingest_method="file"),
+                    [Segment(0.0, 9.0, "九秒文件")], "asr", "en", audio_duration=9.0, force=False,
+                )
+            self.assertEqual(plat_ctx.exception.context.get("reason"), "previous_transcript_kept")
+            self.assertEqual(svc.store.get_segments(plat_ref.key)[0].text, "平台完整字幕")
+
+            # 3. Same-length re-encode (10s -> 9.7s, within 5%/15s tolerance) & language switch (10s zh -> 10s en) MUST succeed
+            reenc_ref = VideoRef("douyin", "reenc10", "https://www.douyin.com/video/reenc10", "重编码", duration=10.0, ingest_method="file")
+            svc.store.save_transcript(reenc_ref, [Segment(0.0, 10.0, "中文原版")], "asr", "zh", audio_duration=10.0)
+            svc.store.save_transcript(
+                VideoRef("douyin", "reenc10", reenc_ref.url, reenc_ref.title, duration=9.7, ingest_method="file"),
+                [Segment(0.0, 9.7, "同长度重编码")], "asr", "zh", audio_duration=9.7, force=False,
+            )
+            self.assertEqual(svc.store.get_segments(reenc_ref.key)[0].text, "同长度重编码")
+            svc.store.save_transcript(
+                VideoRef("douyin", "reenc10", reenc_ref.url, reenc_ref.title, duration=10.0, ingest_method="file"),
+                [Segment(0.0, 10.0, "English full")], "asr", "en", audio_duration=10.0, force=False,
+            )
+            self.assertEqual(svc.store.get_segments(reenc_ref.key)[0].text, "English full")
+
+            # 4. Partial recording (9s of 10s) -> complete (10s) upgrades cleanly without force
+            up_ref = VideoRef("douyin", "upgrade10", "https://www.douyin.com/video/upgrade10", "升级", duration=10.0, ingest_method="browser_audio")
+            svc.store.save_transcript(up_ref, [Segment(0.0, 9.0, "部分录音")], "asr", "zh", audio_duration=9.0)
+            self.assertEqual(svc.store.get_video(up_ref.key)["quality"], "partial_recording")
+            svc.store.save_transcript(
+                VideoRef("douyin", "upgrade10", up_ref.url, up_ref.title, duration=10.0, ingest_method="file"),
+                [Segment(0.0, 10.0, "完整升级稿")], "asr", "zh", audio_duration=10.0, force=False,
+            )
+            self.assertEqual(svc.store.get_video(up_ref.key)["quality"], "complete")
+            self.assertEqual(svc.store.get_segments(up_ref.key)[0].text, "完整升级稿")
+
+            # 5. Explicit force=True allows replacing 3600s with 3240s
+            long_ref = VideoRef("douyin", "shortguard3", "https://www.douyin.com/video/shortguard3", "视频3", duration=3240.0, ingest_method="file")
+            svc.store.save_transcript(long_ref, [Segment(0.0, 3240.0, "强制替换")], "asr", "en", audio_duration=3240.0, force=True)
+            self.assertEqual(svc.store.get_segments(long_ref.key)[0].text, "强制替换")

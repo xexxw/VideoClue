@@ -337,6 +337,24 @@ class Store:
                         reason="previous_transcript_kept", coverage=coverage,
                         quality=quality, stage="store",
                     )
+                if old_quality == "complete" and audio_duration is not None and audio_duration > 0:
+                    ref_dur = max(
+                        float(old["duration"] or 0.0) if known_duration else 0.0,
+                        float(old["audio_duration"] or 0.0),
+                    )
+                    if ref_dur > 0:
+                        # Allow minor container/re-encoding padding (<=5%, capped at 15s, 0.3s floor),
+                        # while rejecting genuinely truncated media even on long recordings.
+                        tol = max(0.3, min(ref_dur * 0.05, 15.0))
+                        if audio_duration < ref_dur - tol:
+                            raise ValidationError(
+                                "Shorter media cannot replace an existing complete transcript. "
+                                "Use force to replace it.",
+                                reason="previous_transcript_kept",
+                                coverage=min(audio_duration / ref_dur, 1.0),
+                                quality="suspected_partial",
+                                stage="store",
+                            )
                 if expected and measured < expected * 0.70 and old_quality not in INCOMPLETE_QUALITIES:
                     previous = conn.execute("SELECT MAX(end) FROM segments WHERE video_key=?",
                                             (video.key,)).fetchone()[0]

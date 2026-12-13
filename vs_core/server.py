@@ -20,6 +20,7 @@ from queue import Empty, Full, Queue
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from . import __version__
 from .config import Settings, load_settings
 from .errors import AuthRequired, NotFound, RateLimited, VideoSeekError, ValidationError
 from .pipeline import MEDIA_SUFFIXES, VideoSeekService
@@ -349,20 +350,22 @@ class AppHandler(BaseHTTPRequestHandler):
                 origin = self.headers.get("Origin", "")
                 if client_ip not in {"127.0.0.1", "::1"} or not self._is_trusted_origin(origin):
                     raise AuthRequired("pairing status is only available on local loopback")
-                caps = self.service.capabilities()
-                eng = caps.get("asr_engine_available")
-                locality = "off" if not eng else ("cloud" if eng == "openai" else "local")
                 reg = self._pairing_registry()
+                clients = reg.list_clients()
                 resp_data: dict[str, Any] = {
                     "port": self.settings.port,
                     "max_upload_mb": _max_upload_bytes() // (1024 * 1024),
-                    "asr_engine": eng,
-                    "asr_locality": locality,
-                    "paired_clients": len(reg.list_clients()),
+                    "paired_clients": len(clients),
                 }
+                # The Web UI polls only for approvals. Extension callers still
+                # receive the current recognition engine and privacy indicator.
+                if query.get("brief") != ["1"]:
+                    eng = self.service.capabilities().get("asr_engine_available")
+                    resp_data["asr_engine"] = eng
+                    resp_data["asr_locality"] = "off" if not eng else ("cloud" if eng == "openai" else "local")
                 if self._is_local_ui_origin(origin):
                     resp_data["pending"] = reg.list_pending()
-                    resp_data["clients"] = reg.list_clients()
+                    resp_data["clients"] = clients
                 return self._json(resp_data)
             if path == "/api/events":
                 return self._events()
@@ -737,6 +740,14 @@ def main() -> None:
     for warning in settings.validate():
         _log("warn", warning)
     server = create_server(settings)
+    print(
+        f"\nVideoClue · 声迹 v{__version__}\n\n"
+        f"  本机工作台    http://{settings.host}:{settings.port}\n"
+        f"  浏览器扩展    首次连接请在网页顶部批准配对\n"
+        f"  停止服务      Ctrl+C\n",
+        file=sys.stderr,
+        flush=True,
+    )
     _log("info", "server started", host=settings.host, port=settings.port)
     try:
         server.serve_forever(poll_interval=0.3)

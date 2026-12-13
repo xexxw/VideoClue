@@ -329,7 +329,7 @@ async function pollPairingRequests() {
   const bar = $('pairingBar');
   if (!bar) return;
   try {
-    const info = await api('/api/pairing/status');
+    const info = await api('/api/pairing/status?brief=1');
     const pairedCount = Number(info.paired_clients || 0);
     const pairedLabel = $('pairedClientsLabel');
     const revokeBtn = $('revokePairsBtn');

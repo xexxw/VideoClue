@@ -1,6 +1,6 @@
 # VideoClue · 声迹
 
-**零依赖本地音视频转写、时间戳全文检索与多 Agent MCP 工作台**
+**把收藏的视频、网课和会议录音变成能搜到原话和时间点的本地知识库。**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776ab.svg)](pyproject.toml)
@@ -8,33 +8,27 @@
 [![MCP Ready](https://img.shields.io/badge/MCP-Antigravity%20%7C%20Claude%20Code%20%7C%20Codex%20%7C%20DSH%20%7C%20WorkBuddy-6d5efc.svg)](#接入-ai-agentantigravity--claude-code--codex--dsh--workbuddy)
 [![Glama MCP](https://img.shields.io/badge/Glama-MCP%20Server-17a673.svg)](https://glama.ai/mcp/servers/xexxw/VideoClue)
 
-把 **本地音视频、会议录音、B站、YouTube 及任意 `yt-dlp` 支持的视频/播客链接** 变成带精确时间戳的本地字幕知识库。  
-平台字幕可用时秒级入库，缺失时自动走本地 **Qwen3-ASR** 离线转写；支持 **SQLite FTS5 跨视频秒搜**、**Agent 批量非标筛选某 UP 主视频**、**可点击跳回原片的 Markdown 导出**与**按需关键帧抽图**。
+记得老师讲过“机会成本”，却忘了在哪一节？导入课程后，搜一次就能看到各集的原话与时间戳。支持导出 SRT、TXT 和 Markdown，B 站和 YouTube 的笔记还可点击时间戳回到原片。
 
----
+| 想做什么 | 从这里开始 | 需要准备 |
+|---|---|---|
+| 先试试跨视频搜索 | [导入样例字幕，启动网页](#手动快速开始cli--本地-web-ui) | Python 3.10+，核心无第三方 Python 依赖 |
+| 转写本地音视频 | [安装本地语音识别](#开启本地离线转写qwen3-asr) | FFmpeg、对应运行时和模型 |
+| 处理视频链接 | [查看平台支持](#复制分享链接能直接转写吗) | 网络访问，部分来源需要 yt-dlp、登录或本地转写 |
+| 边看边收藏 | [安装 Chrome / Edge 扩展](extensions/videoclue-clipper/README.md) | 本机服务、可用的转写引擎和首次配对 |
+| 让 Agent 筛选、总结、问答 | [部署与对话示例](#交给-ai-agent-一键部署与使用推荐) | 支持 MCP 的客户端 |
+
+字幕和索引保存在本机。检索使用 SQLite FTS5（trigram），不可用时回退到普通查询。用 FFmpeg 可从本地视频按时间截取画面。配置好本地模型后，已有媒体可离线转写。云端识别、外部模型和宿主 Agent 可能接收音频或字幕，处理敏感资料前请核对引擎与模型设置。桥接模式使用宿主的模型额度。
 
 ## 复制分享链接能直接转写吗？
 
-网页输入框可粘贴包含**一条** HTTP(S) 链接的分享文案。CLI 请将整段文案作为一个带引号的参数。
+网页可粘贴含一条 HTTP(S) 链接的分享文案，命令行请给整段文案加引号。优先读取平台字幕，缺失时需能获取音频且已配置转写引擎。
 
-- **B 站**支持视频页和 b23.tv 短链。部分字幕需要登录。取不到字幕时，需能读取音频并已配置语音识别。
-- **抖音、小红书（实验性）**支持尝试解析单条视频（可自动从分享文案提取单条链接，识别抖音 `video`/`modal_id` 和小红书 `explore`/`discovery/item` 地址，短链受控最多 3 跳跳转；图文笔记不适用）。
-- 由于平台反爬与登录限制，直接链接解析并不保证对所有视频稳定成功（尚未宣称全量稳定支持）。若解析失败，推荐两种零逆向方式：
-  1. **Chrome / Edge 浏览器扩展（实验原型）**：加载 `extensions/videoclue-clipper/`，仅限连接本机 `http://127.0.0.1:8765`（首次使用需通过 6 位配对码在本机 VideoClue 网页端由用户明确批准，并支持随时撤销），支持「快速导入直链媒体」与「录制当前标签页音频（播完后转写，基于后台 Offscreen `tabCapture`，不含 DRM 保护内容）」。
-  2. **本地音视频带原链接入库**：`python -m vs_core transcribe <文件> --url "<原视频链接>" --title "<标题>" --author "<作者>"`，或通过 MCP `start_transcribe` 传入 `source_url`，入库后保留原链接追溯与去重。
-- 如需配置 `yt-dlp` 登录态，可将 `VS_YT_COOKIES_FILE` 设为单站点 Netscape 格式 Cookie 文件路径（支持 `~` 展开，调用时自动使用临时副本，不修改原文件）。切勿将 Cookie 或带 `xsec_token` 等令牌的链接贴到公开反馈中。
-- **许可与安全边界**：VideoClue 核心代码与扩展均为 MIT 协议、零第三方核心依赖，不内置任何逆向签名爬虫；仅在本机处理用户有权访问的内容。
+- **B 站、YouTube** 支持单视频和合集。B 站支持 b23.tv 短链及分 P。部分字幕或音频需要账号权限。
+- **抖音、小红书（实验性）** 可尝试单条视频详情页或分享短链，图文笔记不适用。解析失败时，在详情页使用扩展的「快速导入直链媒体」。没有可用直链时，可在正常播放的标签页录音，停止后转写。信息流首页可能无法保留作品链接，作者也可能缺失。
+- **已有本地文件** 可用 `python3 -m vs_core transcribe "课程.m4a" --url "原视频详情页地址" --title "课程名" --author "作者"`。通用网页按页面地址和文件内容区分媒体。同页不同文件可分别入库，重新编码后可能视为新文件。
 
-## 为什么选择 VideoClue？
-
-- **零核心依赖，解压即跑**：核心全由 Python 标准库 + SQLite 构成，无 Docker、无 Node/React 构建链，CLI、轻量 Web UI 与 MCP 服务开箱即用。
-- **跨视频知识库 & 全库秒搜**：内置 SQLite FTS5 `trigram` 中文倒排索引，跨几十个视频毫秒定位某句话出现在哪一集、哪一秒，支持合集级观点演进汇总。
-- **Agent 原生协同，零二次付费**：标准 stdio MCP + `SKILL.md` 双形态扩展，原生支持 **Antigravity、Claude Code、Codex、DSH（DeepSeek Harness）、WorkBuddy**；桥接模式（`VS_LLM_MODE=agent`）直接复用当前宿主 Agent 的模型额度，无需另配 LLM API Key。
-- **UP 主 / 频道非标批量筛选转写**：先用 `discover_videos` 拉取候选列表，由 Agent 按自然语言语义筛选（如“近半年超过 15 分钟、讲宏观估值、排除直播切片”），确认后 `start_batch_import` 自动批量转写并归集总结。
-- **三档本地 Qwen3-ASR + 自主追新**：开箱适配 Apple Silicon（MLX）、Windows CPU（ONNX INT8）与 NVIDIA GPU（CrispASR CUDA），100% 离线保护隐私，并支持 `check_asr_updates` 自动检测上游运行时新版本。
-- **笔记友好**：Markdown 导出自动生成可点击回跳 B站 / YouTube 原片的 `[MM:SS]` 链接；内置 `capture_frame` 可按时间戳精准抽取本地视频 PPT/图表关键帧。
-
----
+只处理有权使用的内容。若需向 yt-dlp 提供登录态，可将 `VS_YT_COOKIES_FILE` 设为单站点 Netscape 格式 Cookie 文件路径（支持 `~`，运行时使用临时副本）。反馈问题时请移除 Cookie、分享令牌及个人路径。
 
 ## 交给 AI Agent 一键部署与使用（推荐）
 
@@ -47,7 +41,8 @@
 ```text
 把这段本地会议录音转为中文字幕，找出提到“试点用量”的时间点，并导出 SRT。
 看看这位 B站 UP 主最近半年超过 15 分钟、讲宏观估值且不是直播切片的视频，列出来我确认后批量转写并做合集总结。
-把刚刚入库的视频导出为带原片跳转链接的 Markdown，并把 05:20 的 PPT 画面截一张图。
+把刚刚入库的 B 站视频导出为带原片跳转链接的 Markdown。
+从这份本地视频文件里截取 05:20 的 PPT 画面。
 检查 VideoClue 当前本地 ASR 运行时和模型有没有明显更新。
 ```
 
@@ -55,7 +50,7 @@
 <summary><b>Agent 自动部署步骤（点击展开，供 Agent 读取执行）</b></summary>
 
 1. **确认核心可启动**：在仓库根目录运行 `python3 -m vs_core import-file data/sample.srt` 与 `python3 -m vs_core search "低估值"`（Windows 用 `py -3`），确认返回 `00:00` 和 `01:13` 两处命中。
-2. **准备本机离线转写**：仅处理已有字幕时可跳过；需要处理音视频或网络链接时，运行 `python3 -m vs_core asr-profiles` 查看硬件推荐，按「开启本地离线转写」安装 Python 3.12、FFmpeg 与对应档位权重（已有有效模型直接复用；下载前向用户说明来源和磁盘占用）。
+2. **准备本机离线转写**：仅处理已有字幕时可跳过；需要处理音视频或无字幕的网络视频时，运行 `python3 -m vs_core asr-profiles` 查看硬件推荐，按「开启本地离线转写」安装 Python 3.12、FFmpeg 与对应档位权重（已有有效模型直接复用；下载前向用户说明来源和磁盘占用）。
 3. **注册 MCP 连接器**：使用下方 `workbuddy_setup.py --client <name>` 为当前客户端写入或打印配置（迁移已有配置加 `--update`）。连接后调用 `get_status`、`import_local_file` 与 `search_subtitles` 验收；工具参数见 [MCP 工具参考](skills/videoclue/references/mcp_tools.md)。
 4. **验收实际媒体**：执行 `python3.12 -m vs_core doctor --check`（网络视频另查 `doctor --require-video`），并用本地音频完成一次「转写 → 检索 → 导出」闭环，报告引擎、耗时与时间戳。无音频样本时可用本机短语音离线验证。
 5. **模型更新复核**：当 `get_status` 提示 `asr_freshness.review_due=true` 或用户主动询问时，调用 `check_asr_updates` 与 `get_asr_profiles`，按 [ASR 选型流程](skills/videoclue/references/asr_selection.md) 联网核对新版本并用同段录音实测对比后再切换。
@@ -134,7 +129,7 @@ python3 -m vs_core discover "https://space.bilibili.com/<mid>/video" --limit 30 
 python3 -m vs_core process "https://www.bilibili.com/video/BV..."                 # 导入单视频或合集
 python3 -m vs_core transcribe "/abs/path/audio.m4a" --language zh                 # 本地音视频离线转写
 python3 -m vs_core search "关键词"                                                 # 跨视频时间戳检索
-python3 -m vs_core export <video_key> --fmt md --out notes.md                     # 导出带原片跳转的 MD/SRT/TXT
+python3 -m vs_core export VIDEO_KEY --fmt md --out notes.md                     # 导出 Markdown，支持的平台附原片跳转链接
 python3 -m vs_core capture-frame "/abs/path/video.mp4" 320 --out slide.jpg        # 按秒数截取关键帧
 python3 -m vs_core asr-profiles --check-updates                                   # 检查上游 ASR 运行时更新
 python3 -m vs_core doctor --check --require-video                                 # 完整环境与依赖自检
@@ -157,7 +152,7 @@ videoclue export --keys KEY1 KEY2 --out 选集.md
 - `process` 处理普通 BV 链接指向的视频或指定分 P。显式 `?season_id=…` 处理整季，挑选多条链接用 `batch-import`。
 - 时间单位为秒，返回与左闭右开区间相交的完整字幕。搜索默认 `auto`，字面无命中才扩展。严格区分大小写用 `exact`，需要补充扩展结果用 `fuzzy`。相交上下文只返回一次，通过 `context_ref` 找同一响应中的 `context_id`。
 - 多条导出使用 Markdown。作者名精确匹配，按发布时间倒序排列。键列表按输入顺序去重。单条仍支持 SRT、TXT 和 Markdown。
-- `coverage` 按末条字幕结束时间与已知时长之比估算。字幕或音频不足 70% 标记 `suspected_partial`，默认保护已覆盖至少 85% 的旧字幕。确认替换用 `--force`。片尾静音也可能触发提示，`complete` 不保证逐字准确，历史或缺少时长的记录可能为 `unknown`。
+- `coverage` 估算时间覆盖率，不代表文字准确率。普通字幕会受片尾静音影响；录音从中途开始或原片时长未知时标为 `partial_recording`。看到它或 `suspected_partial` 时请核对原片，避免把片段当作全文。仅在确认替换已有结果时使用 `--force`。
 - `videoclue bili-login` 保存到数据目录。若返回 `active=false`，请检查优先使用的外部 `VS_BILI_COOKIES_FILE`，扫码不会覆盖该文件。
 
 ## 文档与开发
