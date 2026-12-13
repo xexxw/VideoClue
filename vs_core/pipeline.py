@@ -19,6 +19,7 @@ from typing import Callable
 from .adapters.media import capture_frame as _capture_frame, normalize_audio
 from .adapters.base import ParsedSource, SourceAdapter
 from .adapters.router import resolve
+from .adapters.share import canonical_identity, extract_link
 from .asr import ASREngine, select_engine
 from .asr_profiles import timing_for_engine
 from .config import Settings, load_settings
@@ -295,6 +296,7 @@ class VideoSeekService:
         max_duration: float | None = None,
     ) -> dict:
         """Fetch lightweight candidate video metadata (UP space / channel / playlist) for Agent filtering."""
+        url = extract_link(url)
         adapter = resolve(url, self.settings, self.client)
         cap = max(1, min(int(limit), 100))
         parsed = adapter.discover(url, limit=cap)
@@ -376,11 +378,26 @@ class VideoSeekService:
         job_id: str | None = None,
     ) -> dict:
         """Process a filtered list of video URLs sequentially and optionally group into a collection."""
-        unique_urls = list(dict.fromkeys(str(u).strip() for u in (urls or []) if str(u).strip()))
-        if not unique_urls:
+        raw_urls = [str(u).strip() for u in (urls or []) if str(u).strip()]
+        if not raw_urls:
             raise ValidationError("urls must be a non-empty list")
-        if len(unique_urls) > 100:
-            raise ValidationError("urls exceeds maximum batch size of 100", count=len(unique_urls))
+        if len(raw_urls) > 100:
+            raise ValidationError("urls exceeds maximum batch size of 100", count=len(raw_urls))
+
+        cleaned_urls: list[str] = []
+        pre_errors: list[dict] = []
+        for raw in raw_urls:
+            try:
+                cleaned_urls.append(extract_link(raw))
+            except VideoSeekError as exc:
+                pre_errors.append({"url": raw[:200], "stage": "resolve", **exc.as_dict()})
+        unique_urls = list(dict.fromkeys(cleaned_urls))
+        if not unique_urls:
+            return {
+                "collection_id": None, "collection_title": collection_title.strip()[:120],
+                "requested": len(raw_urls), "subtitle_only": subtitle_only, "cancelled": False,
+                "processed": [], "skipped": [], "errors": pre_errors,
+            }
 
         collection_id: str | None = None
         if collection_title.strip():
@@ -393,8 +410,8 @@ class VideoSeekService:
 
         processed: list[dict] = []
         skipped: list[dict] = []
-        errors: list[dict] = []
-        total = len(unique_urls)
+        errors: list[dict] = list(pre_errors)
+        total = len(unique_urls) + len(pre_errors)
 
         def report(idx: int, current_label: str) -> None:
             if not job_id:
@@ -419,6 +436,7 @@ class VideoSeekService:
             try:
                 video = known.get(url)
                 if video is None:
+                    url = extract_link(url)
                     adapter = resolve(url, self.settings, self.client)
                     parsed = adapter.parse(url)
                     if not parsed.videos:
@@ -474,6 +492,7 @@ class VideoSeekService:
         self, url: str, force: bool = False, summarize: bool = False, level: str = "balanced"
     ) -> dict:
         try:
+            url = extract_link(url)
             adapter = resolve(url, self.settings, self.client)
             parsed = adapter.parse(url)
         except VideoSeekError as exc:
@@ -593,7 +612,17 @@ class VideoSeekService:
             return engine.transcribe(wav, language), engine.name, duration
 
     def import_media(
-        self, path: str | Path, title: str = "", language: str = "auto", force: bool = False,
+        self,
+        path: str | Path,
+        title: str = "",
+        language: str = "auto",
+        force: bool = False,
+        *,
+        source_url: str = "",
+        author: str = "",
+        platform: str = "",
+        ingest_method: str = "file",
+        persist_local_path: bool = True,
     ) -> dict:
         file = Path(path).expanduser().resolve()
         if not file.is_file():
@@ -603,10 +632,33 @@ class VideoSeekService:
         language = language.strip().lower() or "auto"
         if language != "auto" and not re.fullmatch(r"[a-z]{2,3}", language):
             raise ValidationError("language must be auto or an ISO language code such as zh or en")
-        stat = file.stat()
-        fingerprint = f"{file.as_uri()}|{stat.st_size}|{stat.st_mtime_ns}"
-        digest = hashlib.sha256(fingerprint.encode()).hexdigest()[:20]
-        video = VideoRef("local", f"media-{digest}", file.as_uri(), title or file.stem)
+
+        clean_source = extract_link(source_url) if source_url.strip() else ""
+        local_ref = str(file) if persist_local_path else ""
+        method = (ingest_method or "file").strip()[:32] or "file"
+        if clean_source:
+            ident = canonical_identity(clean_source)
+            if ident:
+                plat, vid, norm_url = ident
+                video = VideoRef(
+                    platform or plat, vid, norm_url, title or vid,
+                    author=author.strip(), local_path=local_ref, ingest_method=method,
+                )
+            else:
+                plat_clean = re.sub(r"[^a-z0-9_-]", "", (platform or "web").strip().lower()) or "web"
+                vid = f"url-{hashlib.sha256(clean_source.encode('utf-8')).hexdigest()[:20]}"
+                video = VideoRef(
+                    plat_clean, vid, clean_source, title or file.stem,
+                    author=author.strip(), local_path=local_ref, ingest_method=method,
+                )
+        else:
+            stat = file.stat()
+            fingerprint = f"{file.as_uri()}|{stat.st_size}|{stat.st_mtime_ns}"
+            digest = hashlib.sha256(fingerprint.encode()).hexdigest()[:20]
+            video = VideoRef(
+                "local", f"media-{digest}", file.as_uri(), title or file.stem,
+                author=author.strip(), local_path=local_ref, ingest_method=method,
+            )
 
         engine = select_engine(self.settings, language)
         settings = self.settings
@@ -622,12 +674,18 @@ class VideoSeekService:
             [language, engine.name, options.get(engine.name, ())],
         ).encode()).hexdigest()
         metadata = {"key": video.key, "source": "asr", "engine": engine.name,
-                    "timestamp_precision": timing_for_engine(engine.name), "language": language}
+                    "timestamp_precision": timing_for_engine(engine.name), "language": language,
+                    "ingest_method": method}
         with _ASR_LOCK:
             cached = None if force else self.store.cached_media(video.key, signature)
             if cached:
                 return {**metadata, "title": cached["title"], "duration": cached["duration"],
                         "segments": cached["segment_count"], "cached": True, **_quality(cached)}
+            if not force and clean_source and self.store.has_transcript(video.key):
+                existing = self.store.get_video(video.key)
+                seg_count = len(self.store.get_segments(video.key))
+                return {**metadata, "title": existing["title"], "duration": existing["duration"],
+                        "segments": seg_count, "cached": True, **_quality(existing)}
             segments, _, audio_duration = self._transcribe_audio(
                 lambda wav: normalize_audio(settings, file, wav), language, engine,
             )
@@ -637,7 +695,7 @@ class VideoSeekService:
             count = self.store.save_transcript(video, segments, "asr", language, media_signature=signature,
                                                audio_duration=audio_duration, force=force)
             stored = self.store.get_video(video.key)
-        return {**metadata, "title": video.title, "segments": count,
+        return {**metadata, "title": stored["title"], "segments": count,
                 "duration": stored["duration"], "cached": False, **_quality(stored)}
 
     def import_file(self, path: str | Path, title: str = "") -> dict:
@@ -825,11 +883,15 @@ class VideoSeekService:
         source = Path(raw).expanduser()
         if not source.is_file():
             video = self.store.get_video(raw)
-            url = str(video.get("url") or "")
-            if not url.startswith("file://"):
-                raise ValidationError("capture_frame only supports local video files", key=raw)
-            parsed = urllib.parse.urlsplit(url)
-            source = Path(urllib.request.url2pathname(parsed.path))
+            local_path = str(video.get("local_path") or "").strip()
+            if local_path:
+                source = Path(local_path).expanduser()
+            else:
+                url = str(video.get("url") or "")
+                if not url.startswith("file://"):
+                    raise ValidationError("capture_frame only supports local video files", key=raw)
+                parsed = urllib.parse.urlsplit(url)
+                source = Path(urllib.request.url2pathname(parsed.path))
         source = source.resolve()
         if not source.is_file():
             raise NotFound("video file not found", path=str(source))

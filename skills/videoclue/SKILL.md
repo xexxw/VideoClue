@@ -9,7 +9,8 @@ description: 用声迹连接器导入 B站/YouTube/通用视频、UP主/频道�
 
 1. 第一次调用时用 `get_status` 检查。处理本地音视频或验证平台视频导入前，核对 `ffmpeg`、`asr_engine_available` 和 `asr_engine_reason`；平台链接另检查 `yt_dlp`。若返回的 `asr_freshness.review_due` 为 `true`，可简短提示用户当前 ASR 基线已超 30 天未复核，询问是否检查更新。缺少 ASR 时，已获部署授权且可执行终端命令的 Agent 应按 README 先准备本机档，重启连接器复查。
    - **B站登录态自动引导**：处理 B站链接或 UP 主空间时，若 `capabilities.bilibili_subtitle_auth` 为 `false`，或遇到 `-352` 风控 / `auth_required` / `preview_only`（充电试看截断），优先调用 `start_bili_login`（若当前会话未重载出该工具，可用 CLI `python -m vs_core bili-login --generate-only`）生成登录二维码，**生成后立刻将二维码图片（`qr_image`）展示给用户（不要做多余检查消耗 180 秒有效期）**，随后调用 `poll_bili_login`（或 `bili-login --poll <key>`）保存 `data/bili_cookies.txt`（active=true 时立即生效，active=false 时检查优先使用的外部 Cookie 文件），不要盲目回退下载预览音频。
-2. 本地字幕使用 `import_local_file`。本地音视频使用 `start_transcribe`，默认自动识别语言，用户指定语言时传 `language`。单条 B站/YouTube 或合集使用 `start_import_video`，优先采用平台字幕，缺字幕时再转写音频。文件用已确认的绝对路径。
+2. 本地字幕使用 `import_local_file`。本地音视频使用 `start_transcribe`，默认自动识别语言，用户指定语言时传 `language`；若音频来自抖音/小红书等网页视频，一并传入 `source_url`、`title`、`author`、`platform` 以便保留原链接与去重。单条 B站/YouTube 或合集使用 `start_import_video`，优先采用平台字幕，缺字幕时再转写音频。文件用已确认的绝对路径。
+   - **抖音 / 小红书等强风控站点联动**：先尝试 `start_import_video`。若返回 `next_action: "browser_import"`（如 403 / 无可用流），检查宿主 Agent 是否具备浏览器能力：有浏览器能力且在用户授权范围内时，可获取页面可用媒体后调用 `start_transcribe(path=..., source_url=..., title=..., author=..., platform=..., ingest_method="agent_browser")` 入库；若无浏览器能力，明确引导用户使用仓库内置的 Chrome/Edge 扩展（`extensions/videoclue-clipper/`，支持快速导入与标签页音频采集）或导入本地音视频文件。
 3. **UP 主 / 频道批量条件转写（两阶段协同）**：当用户要求按非标条件筛选某 UP 主、YouTube 频道或长播放列表的视频（如“近半年讲宏观、超过 15 分钟、排除直播切片”）时：
    - 第一步：先调用 `discover_videos` 拉取候选视频元数据（不下载不转写），可配合 `limit`、`since`、`min_duration`、`max_duration` 做粗筛。
    - 第二步：由 Agent 根据标题、简介、时长、发布时间、`already_ingested` 做语义筛选，向用户展示命中清单、未入库条数和总时长预估；用户确认后（或已明确授权自动执行），调用 `start_batch_import` 批量入队，并传 `collection_title` 自动归集（若用户只要快速抓平台字幕可设 `subtitle_only: true`）。转写完成后可直接对返回的 `collection_id` 调用 `start_analysis(kind="batch")` 汇总。

@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "VideoClue · 声迹 Clipper",
+  "version": "0.1.0",
+  "description": "将当前浏览器页面的视频/音频一键发送到本机 VideoClue 知识库进行本地转写与检索（支持快速导入与标签页音频采集）。",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage",
+    "tabCapture"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "action": {
+    "default_title": "VideoClue · 声迹",
+    "default_popup": "popup.html"
+  }
+}

@@ -132,7 +132,13 @@ class StoreTests(unittest.TestCase):
         self.store.save_transcript(video(), segs, "platform")
         other = VideoRef("local", "other", "file:///other")
         self.store.save_transcript(other, [Segment(0, 2, "Independent transcript")], "local")
-        self.store.save_transcript(video(), [Segment(0, 2, "Replacement transcript")], "asr")
+        known = video()
+        known.duration = max(seg.end for seg in segs)
+        replacement = [Segment(0, 2, "Replacement transcript")]
+        with self.assertRaises(ValidationError):
+            self.store.save_transcript(known, replacement, "asr")
+        self.assertTrue(self.store.search("低估值", video().key))
+        self.store.save_transcript(known, replacement, "asr", force=True)
         self.assertEqual(self.store.stats()["segments"], 2)
         self.assertFalse(self.store.search("低估值", video().key))
         self.assertEqual(len(self.store.search("Replacement", video().key)), 1)

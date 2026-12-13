@@ -1,0 +1,81 @@
+* { box-sizing: border-box; }
+body {
+  width: 340px;
+  margin: 0;
+  padding: 14px;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+  font-size: 13px;
+  color: #1f2328;
+  background: #f8f9fb;
+}
+.head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+}
+.brand { font-weight: 600; font-size: 14px; }
+.pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 500;
+}
+.pill.ok { background: #dafbe1; color: #116329; }
+.pill.off { background: #ffebe9; color: #cf222e; }
+.card {
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+.label { font-size: 11px; color: #57606a; margin-bottom: 4px; }
+.title { font-weight: 600; line-height: 1.4; word-break: break-word; }
+.sub { font-size: 12px; color: #57606a; margin-top: 4px; }
+.hint { font-size: 11.5px; color: #9a6700; margin-top: 6px; line-height: 1.4; }
+.actions { display: flex; flex-direction: column; gap: 8px; }
+.btn {
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 9px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn.primary { background: #1f6feb; color: #fff; }
+.btn.secondary { background: #fff; border-color: #d0d7de; color: #1f2328; }
+.btn.ghost { background: transparent; border-color: #d0d7de; color: #57606a; }
+.btn.small { padding: 5px 10px; font-size: 12px; }
+.rec-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: #fff8c5;
+  border: 1px solid #f0d57c;
+  border-radius: 8px;
+  padding: 6px 8px;
+}
+.timer { font-variant-numeric: tabular-nums; font-weight: 600; color: #cf222e; flex: 1; }
+.status-box {
+  margin-top: 10px;
+  padding: 8px 10px;
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.link { display: inline-block; margin-top: 6px; color: #1f6feb; text-decoration: none; }
+.settings { margin-top: 10px; font-size: 12px; color: #57606a; }
+.settings summary { cursor: pointer; user-select: none; }
+.row { display: flex; gap: 6px; margin-top: 6px; }
+.row input {
+  flex: 1;
+  padding: 5px 8px;
+  border: 1px solid #d0d7de;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.hidden { display: none !important; }

@@ -128,8 +128,10 @@ TOOLS.extend([
           {}, []),
     _tool("start_import_video", "Start a long video/collection import; poll get_job for the result.",
           {**TOOLS[0]["inputSchema"]["properties"]}, ["url"]),
-    _tool("start_transcribe", "Transcribe a local audio/video file; poll get_job for timestamps and its key.",
-          {"path": _STRING, "title": _STRING, "language": _STRING, "force": {"type": "boolean"}}, ["path"]),
+    _tool("start_transcribe", "Transcribe a local audio/video file; poll get_job for timestamps and its key. "
+          "Pass optional source_url/author/platform when ingesting media obtained from a browser or external tool.",
+          {"path": _STRING, "title": _STRING, "language": _STRING, "force": {"type": "boolean"},
+           "source_url": _STRING, "author": _STRING, "platform": _STRING, "ingest_method": _STRING}, ["path"]),
     _tool("start_analysis", "Start a summary, collection digest, or answer. In WorkBuddy mode, answer "
           "llm_pending_requests via llm_reply, then poll get_job; repeat for multi-part summaries.",
           {"kind": {"type": "string", "enum": ["summary", "batch", "ask"]}, "key": _STRING,
@@ -244,7 +246,11 @@ def _call(name: str, args: dict, service: VideoSeekService):
     if name == "start_transcribe":
         path = args["path"]
         return {"job_id": service.start_job(path, lambda: service.import_media(
-            path, args.get("title", ""), args.get("language", "auto"), args.get("force", False)
+            path, args.get("title", ""), args.get("language", "auto"), args.get("force", False),
+            source_url=str(args.get("source_url") or ""),
+            author=str(args.get("author") or ""),
+            platform=str(args.get("platform") or ""),
+            ingest_method=str(args.get("ingest_method") or "file"),
         ))}
     if name == "start_analysis":
         kind = args["kind"]

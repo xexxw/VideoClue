@@ -93,6 +93,9 @@ def build_parser() -> argparse.ArgumentParser:
     transcribe.add_argument("path")
     transcribe.add_argument("--title", default="")
     transcribe.add_argument("--language", default="auto", help="auto, zh, en, etc.")
+    transcribe.add_argument("--url", default="", help="optional original page URL (e.g. Douyin/XHS) for traceability")
+    transcribe.add_argument("--author", default="", help="optional author/creator name")
+    transcribe.add_argument("--platform", default="", help="optional platform name (douyin/xiaohongshu/web)")
     transcribe.add_argument("--force", action="store_true")
 
     videos = sub.add_parser("videos", help="list ingested videos")
@@ -240,7 +243,10 @@ def dispatch(args) -> None:
     elif args.cmd == "import-file":
         out(service.import_file(args.path, args.title))
     elif args.cmd == "transcribe":
-        out(service.import_media(args.path, args.title, args.language, args.force))
+        out(service.import_media(
+            args.path, args.title, args.language, args.force,
+            source_url=args.url, author=args.author, platform=args.platform,
+        ))
     elif args.cmd == "videos":
         out(service.videos(args.collection))
     elif args.cmd == "subtitles":

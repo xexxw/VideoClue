@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>VideoClue · 声迹</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="head">
+    <div class="brand">▶ VideoClue · 声迹</div>
+    <span id="conn" class="pill off">未连接</span>
+  </header>
+
+  <section class="card" id="metaCard">
+    <div class="label" id="platformLabel">正在检测当前页面…</div>
+    <div class="title" id="videoTitle">—</div>
+    <div class="sub" id="videoInfo"></div>
+    <div class="hint" id="modeHint"></div>
+  </section>
+
+  <section class="actions">
+    <button id="btnFast" class="btn primary" disabled>快速导入（直链媒体）</button>
+    <button id="btnCapture" class="btn secondary">播放转写（采集标签页音频）</button>
+    <div id="recRow" class="rec-row hidden">
+      <span id="recTimer" class="timer">● 00:00</span>
+      <button id="btnStop" class="btn primary small">停止并转写</button>
+      <button id="btnCancelRec" class="btn ghost small">取消</button>
+    </div>
+  </section>
+
+  <section class="status-box hidden" id="statusBox">
+    <div id="statusText">准备就绪</div>
+    <a id="openWeb" class="link hidden" href="#" target="_blank">在 VideoClue 中查看</a>
+  </section>
+
+  <details class="settings">
+    <summary>服务设置（默认 127.0.0.1:8765）</summary>
+    <div class="row">
+      <input id="endpointInput" type="url" placeholder="http://127.0.0.1:8765">
+      <button id="btnPair" class="btn ghost small">保存并配对</button>
+    </div>
+  </details>
+
+  <script src="popup.js"></script>
+</body>
+</html>

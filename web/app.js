@@ -157,7 +157,7 @@ async function processUrl() {
   $('go').disabled = true;
   try {
     let first = null;
-    if (/^https?:\/\//i.test(raw)) {
+    if (/https?:\/\//i.test(raw)) {
       const submitted = await post('/api/process/async', {
         url: raw, force: $('force').checked, summarize: $('withSummary').checked, level: $('level').value,
       });

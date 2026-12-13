@@ -29,6 +29,8 @@ class VideoRef:
     author: str = ""
     published_at: str = ""
     description: str = ""
+    local_path: str = ""
+    ingest_method: str = ""
     extra: dict = field(default_factory=dict)
 
     @property

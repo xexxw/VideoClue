@@ -4,22 +4,67 @@ from __future__ import annotations
 import json
 import logging
 import mimetypes
+import os
+import secrets
+import shutil
 import signal
 import sys
+import tempfile
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Empty, Full, Queue
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from .config import Settings, load_settings
-from .errors import NotFound, VideoSeekError, ValidationError
-from .pipeline import VideoSeekService
+from .errors import AuthRequired, NotFound, VideoSeekError, ValidationError
+from .pipeline import MEDIA_SUFFIXES, VideoSeekService
 
 MAX_BODY = 1024 * 1024
+DEFAULT_MAX_UPLOAD_MB = 512
+_MIME_TO_EXT = {
+    "audio/webm": ".webm",
+    "video/webm": ".webm",
+    "audio/mp4": ".m4a",
+    "video/mp4": ".mp4",
+    "audio/mpeg": ".mp3",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/ogg": ".ogg",
+    "audio/opus": ".opus",
+    "audio/aac": ".aac",
+    "video/quicktime": ".mov",
+    "video/x-matroska": ".mkv",
+}
 logger = logging.getLogger("videoclue")
+
+
+def _pairing_token(settings: Settings) -> str:
+    """Load or generate a local-only pairing token (0600) for browser extensions."""
+    path = settings.data_dir / "extension_token"
+    if path.is_file():
+        token = path.read_text(encoding="utf-8").strip()
+        if len(token) >= 16:
+            return token
+    path.parent.mkdir(parents=True, exist_ok=True)
+    token = secrets.token_urlsafe(24)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(token + "\n", encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(tmp, 0o600)
+    tmp.replace(path)
+    return token
+
+
+def _max_upload_bytes() -> int:
+    raw = os.environ.get("VS_MAX_UPLOAD_MB", "").strip()
+    try:
+        mb = int(raw) if raw else DEFAULT_MAX_UPLOAD_MB
+    except ValueError:
+        mb = DEFAULT_MAX_UPLOAD_MB
+    return max(1, min(mb, 2048)) * 1024 * 1024
 
 
 def _log(level: str, message: str, request_id: str = "", **fields: Any) -> None:
@@ -42,12 +87,21 @@ class AppHandler(BaseHTTPRequestHandler):
         _log("info", "http", path=fmt % args)
 
     # ---- response helpers --------------------------------------------------
+    def _is_trusted_origin(self, origin: str) -> bool:
+        if not origin:
+            return True
+        allowed = {f"http://127.0.0.1:{self.settings.port}", f"http://localhost:{self.settings.port}"}
+        return origin in allowed or origin.startswith(("chrome-extension://", "moz-extension://"))
+
     def _headers(self, extra: dict | None = None) -> None:
         origin = self.headers.get("Origin", "")
-        allowed = {f"http://127.0.0.1:{self.settings.port}", f"http://localhost:{self.settings.port}"}
-        if origin in allowed:
+        if origin and self._is_trusted_origin(origin):
             self.send_header("Access-Control-Allow-Origin", origin)
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Content-Type, X-VideoClue-Token, X-Video-Url, X-Video-Title, "
+                "X-Video-Author, X-Video-Platform, X-Ingest-Method, X-Media-Ext, X-Language, X-Force",
+            )
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
@@ -129,6 +183,16 @@ class AppHandler(BaseHTTPRequestHandler):
                 return self._json({"status": "ok"})
             if path == "/ready":
                 return self._json({"ready": True, "capabilities": self.service.capabilities()})
+            if path == "/api/pairing":
+                client_ip = (self.client_address[0] if self.client_address else "")
+                origin = self.headers.get("Origin", "")
+                if client_ip not in {"127.0.0.1", "::1"} or not self._is_trusted_origin(origin):
+                    raise AuthRequired("pairing is only allowed from local loopback or trusted browser extension")
+                return self._json({
+                    "token": _pairing_token(self.settings),
+                    "port": self.settings.port,
+                    "max_upload_mb": _max_upload_bytes() // (1024 * 1024),
+                })
             if path == "/api/events":
                 return self._events()
             if path == "/api/capabilities":
@@ -192,10 +256,86 @@ class AppHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._error(exc)
 
+    def _handle_upload(self) -> None:
+        client_ip = (self.client_address[0] if self.client_address else "")
+        if client_ip not in {"127.0.0.1", "::1"}:
+            raise AuthRequired("media upload is only allowed on local loopback")
+        supplied = (self.headers.get("X-VideoClue-Token") or "").strip()
+        expected = _pairing_token(self.settings)
+        if not supplied or not secrets.compare_digest(supplied, expected):
+            raise AuthRequired("invalid or missing X-VideoClue-Token; pair with GET /api/pairing first")
+
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError as exc:
+            raise ValidationError("invalid Content-Length") from exc
+        limit = _max_upload_bytes()
+        if length <= 0:
+            raise ValidationError("empty media upload")
+        if length > limit:
+            raise ValidationError("uploaded media exceeds size limit", limit_bytes=limit)
+
+        raw_ext = (self.headers.get("X-Media-Ext") or "").strip().lower()
+        if raw_ext and not raw_ext.startswith("."):
+            raw_ext = "." + raw_ext
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        ext = raw_ext if raw_ext in MEDIA_SUFFIXES else _MIME_TO_EXT.get(ctype, "")
+        if ext not in MEDIA_SUFFIXES:
+            raise ValidationError("unsupported media type; send audio/webm, video/mp4, audio/mp4, etc.", content_type=ctype)
+
+        def hdr(name: str, max_len: int = 1000) -> str:
+            val = unquote((self.headers.get(name) or "").strip())
+            return val[:max_len]
+
+        source_url = hdr("X-Video-Url", 2000)
+        title = hdr("X-Video-Title", 300)
+        author = hdr("X-Video-Author", 120)
+        platform = hdr("X-Video-Platform", 40)
+        ingest_method = hdr("X-Ingest-Method", 32) or "browser_upload"
+        language = hdr("X-Language", 16) or "auto"
+        force = hdr("X-Force", 8).lower() in {"1", "true", "yes"}
+
+        upload_dir = Path(tempfile.mkdtemp(prefix="videoclue-upload-"))
+        media_file = upload_dir / f"upload{ext}"
+        try:
+            remaining = length
+            with media_file.open("wb") as out:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        raise ValidationError("incomplete media upload stream")
+                    out.write(chunk)
+                    remaining -= len(chunk)
+
+            def run_upload() -> dict:
+                try:
+                    return self.service.import_media(
+                        media_file,
+                        title=title,
+                        language=language,
+                        force=force,
+                        source_url=source_url,
+                        author=author,
+                        platform=platform,
+                        ingest_method=ingest_method,
+                        persist_local_path=False,
+                    )
+                finally:
+                    shutil.rmtree(upload_dir, ignore_errors=True)
+
+            label = title or platform or "browser-upload"
+            job_id = self.service.start_job(label, run_upload)
+            self._json({"job_id": job_id, "status": "PROCESSING", "bytes": length}, 202)
+        except Exception:
+            shutil.rmtree(upload_dir, ignore_errors=True)
+            raise
+
     def do_POST(self) -> None:
         self.request_id = uuid.uuid4().hex[:8]
         path = urlsplit(self.path).path
         try:
+            if path == "/api/ingest/upload":
+                return self._handle_upload()
             data = self._body()
             if path in ("/api/process", "/api/process/async"):
                 url = self._str(data, "url", required=True)
@@ -217,8 +357,17 @@ class AppHandler(BaseHTTPRequestHandler):
                 title = self._str(data, "title")
                 language = self._str(data, "language") or "auto"
                 force = bool(data.get("force", False))
+                source_url = self._str(data, "source_url")
+                author = self._str(data, "author")
+                platform = self._str(data, "platform")
+                ingest_method = self._str(data, "ingest_method") or "file"
                 job_id = self.service.start_job(
-                    media_path, lambda: self.service.import_media(media_path, title, language, force),
+                    title or media_path,
+                    lambda: self.service.import_media(
+                        media_path, title, language, force,
+                        source_url=source_url, author=author, platform=platform,
+                        ingest_method=ingest_method,
+                    ),
                 )
                 return self._json({"job_id": job_id, "status": "PROCESSING"}, 202)
             if path == "/api/discover":

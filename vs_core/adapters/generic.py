@@ -10,6 +10,7 @@ from ..errors import SourceError, SubtitleNotFound
 from ..models import Segment, VideoRef
 from ..subtitles import parse_auto
 from .base import ParsedSource, SourceAdapter
+from .share import mobile_link, redact_error_detail
 from .media import download_audio, fetch_subtitle_files, ytdlp
 
 
@@ -28,8 +29,32 @@ def _slug(raw: object, fallback: str) -> str:
 class GenericAdapter(SourceAdapter):
     name = "generic"
 
+    def _cookie_args(self) -> list[str]:
+        if self.settings.yt_cookies_file:
+            cookie_path = Path(self.settings.yt_cookies_file).expanduser()
+            if cookie_path.is_file():
+                return ["--cookies", str(cookie_path)]
+        return []
+
     def parse(self, url: str) -> ParsedSource:
-        out = ytdlp(self.settings, ["--skip-download", "--dump-json", "--no-playlist", "--", url], timeout=180)
+        url = mobile_link(url, self.settings.http_timeout)
+        args = ["--skip-download", "--dump-json", "--no-playlist", *self._cookie_args()]
+        try:
+            out = ytdlp(self.settings, [*args, "--", url], timeout=180)
+        except SourceError as exc:
+            if exc.message == "yt-dlp failed" and url.startswith(("https://www.douyin.com/video/", "https://www.xiaohongshu.com/explore/")):
+                plat = "douyin" if "douyin.com" in url else "xiaohongshu"
+                detail = redact_error_detail(str(exc.context.get("detail") or ""))
+                raise SourceError(
+                    "视频解析失败，请确认是可播放的视频并保留完整分享参数。"
+                    "可使用浏览器扩展导入，或配置 VS_YT_COOKIES_FILE / 导入本地文件。",
+                    platform=plat,
+                    stage="resolve",
+                    retryable=False,
+                    next_action="browser_import",
+                    detail=detail,
+                ) from exc
+            raise
         lines = [ln for ln in out.strip().splitlines() if ln.strip().startswith("{")]
         if not lines:
             raise SourceError("yt-dlp returned no metadata for link", url=url[:200])
@@ -40,8 +65,15 @@ class GenericAdapter(SourceAdapter):
         return ParsedSource([self._to_ref(meta, url)])
 
     def discover(self, url: str, limit: int = 30) -> ParsedSource:
+        url = mobile_link(url, self.settings.http_timeout)
+        if url.startswith(("https://www.douyin.com/video/", "https://www.xiaohongshu.com/explore/")):
+            return self.parse(url)
         cap = max(1, min(int(limit), 100))
-        out = ytdlp(self.settings, ["--flat-playlist", "--dump-json", "--playlist-end", str(cap), "--", url], timeout=300)
+        out = ytdlp(
+            self.settings,
+            ["--flat-playlist", "--dump-json", "--playlist-end", str(cap), *self._cookie_args(), "--", url],
+            timeout=300,
+        )
         videos: list[VideoRef] = []
         title = ""
         for idx, line in enumerate(out.strip().splitlines(), 1):

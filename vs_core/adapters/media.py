@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 from ..config import Settings
@@ -26,8 +27,23 @@ def ytdlp(settings: Settings, args: list[str], timeout: int = 180,
     ffmpeg = shutil.which(settings.ffmpeg_bin)
     location = ["--ffmpeg-location", ffmpeg] if ffmpeg else []
     js = ["--js-runtimes", settings.ytdlp_js_runtime] if settings.ytdlp_js_runtime else []
-    proc = _run([binary, "--ignore-config", "--no-warnings", "--encoding", "utf-8",
-                 *location, *js, *args], timeout)
+    # yt-dlp writes its jar on exit. Never mutate the user's exported cookies.
+    argv = [binary, "--ignore-config", "--no-warnings", "--encoding", "utf-8",
+            *location, *js, *args]
+    if "--cookies" in argv:
+        index = argv.index("--cookies") + 1
+        if index >= len(argv):
+            raise SourceError("Cookie 参数缺失文件路径", stage="resolve", retryable=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            jar = Path(tmp) / "cookies.txt"
+            try:
+                shutil.copyfile(Path(argv[index]).expanduser(), jar)
+            except OSError as exc:
+                raise SourceError("无法读取 Cookie 文件，请检查文件路径和权限", stage="resolve", retryable=False) from exc
+            argv[index] = str(jar)
+            proc = _run(argv, timeout)
+    else:
+        proc = _run(argv, timeout)
     if proc.returncode != 0 and not allow_nonzero:
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
         raise SourceError("yt-dlp failed", detail=" | ".join(detail))
@@ -46,8 +62,8 @@ def download_audio(
     dest.parent.mkdir(parents=True, exist_ok=True)
     cmd = ["-f", "bestaudio/best", "--no-playlist", "--no-simulate", "-o",
            str(dest.with_name("source.%(ext)s")), "--print", "after_move:filepath"]
-    cookie_path = Path(cookies_file) if cookies_file else (
-        Path(settings.yt_cookies_file) if settings.yt_cookies_file else None
+    cookie_path = Path(cookies_file).expanduser() if cookies_file else (
+        Path(settings.yt_cookies_file).expanduser() if settings.yt_cookies_file else None
     )
     if cookie_path and cookie_path.exists():
         cmd += ["--cookies", str(cookie_path)]
@@ -112,8 +128,8 @@ def fetch_subtitle_files(
         "--sub-langs", langs, "--convert-subs", "srt",
         "-o", template, "--force-overwrites", "--no-playlist",
     ]
-    cookie_path = cookies_file if cookies_file else (
-        Path(settings.yt_cookies_file) if settings.yt_cookies_file else None
+    cookie_path = Path(cookies_file).expanduser() if cookies_file else (
+        Path(settings.yt_cookies_file).expanduser() if settings.yt_cookies_file else None
     )
     if cookie_path and Path(cookie_path).exists():
         args += ["--cookies", str(cookie_path)]

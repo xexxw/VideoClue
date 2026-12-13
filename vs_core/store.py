@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
+from .adapters.share import canonical_identity
 from .errors import NotFound, ValidationError
 from .models import Segment, VideoRef, format_time
 
@@ -153,6 +154,8 @@ class Store:
                 "coverage": "REAL",
                 "audio_duration": "REAL",
                 "transcript_end": "REAL",
+                "local_path": "TEXT NOT NULL DEFAULT ''",
+                "ingest_method": "TEXT NOT NULL DEFAULT ''",
             })
             self._ensure_columns(conn, "jobs", {
                 "progress_json": "TEXT NOT NULL DEFAULT ''",
@@ -239,10 +242,11 @@ class Store:
             """INSERT INTO videos
                (key, platform, video_id, url, title, duration, cid, collection_id,
                 collection_title, page, author, published_at, description,
-                transcript_source, language, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                local_path, ingest_method, transcript_source, language, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(key) DO UPDATE SET
-                 title=excluded.title,
+                 title=COALESCE(NULLIF(excluded.title,''), videos.title),
+                 url=COALESCE(NULLIF(excluded.url,''), videos.url),
                  duration=CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE videos.duration END,
                  cid=COALESCE(NULLIF(excluded.cid,''), videos.cid),
                  collection_id=COALESCE(excluded.collection_id, videos.collection_id),
@@ -250,6 +254,8 @@ class Store:
                  author=COALESCE(NULLIF(excluded.author,''), videos.author),
                  published_at=COALESCE(NULLIF(excluded.published_at,''), videos.published_at),
                  description=COALESCE(NULLIF(excluded.description,''), videos.description),
+                 local_path=COALESCE(NULLIF(excluded.local_path,''), videos.local_path),
+                 ingest_method=COALESCE(NULLIF(excluded.ingest_method,''), videos.ingest_method),
                  transcript_source=COALESCE(NULLIF(excluded.transcript_source,''), videos.transcript_source),
                  language=COALESCE(NULLIF(excluded.language,''), videos.language),
                  updated_at=excluded.updated_at""",
@@ -257,7 +263,7 @@ class Store:
                 video.key, video.platform, video.video_id, video.url, video.title,
                 video.duration, video.cid, video.collection_id, video.collection_title,
                 video.page, video.author, video.published_at, video.description[:2000],
-                source, language, _now(),
+                video.local_path, video.ingest_method, source, language, _now(),
             ),
         )
 
@@ -383,18 +389,38 @@ class Store:
         return row is not None
 
     def ingested_urls(self, urls: list[str]) -> dict[str, VideoRef]:
-        # Only trust canonical Bilibili links. Playlists and redirects may change target.
-        candidates = [u for u in urls if re.fullmatch(
-            r"https://www\.bilibili\.com/video/(?:BV[0-9A-Za-z]{10}|av\d+)(?:\?p=\d+)?", u)]
-        if not candidates:
+        """Stage-1 pre-parse dedup for canonical single-video URLs (Bilibili/Douyin/XHS/YouTube)."""
+        key_to_urls: dict[str, list[str]] = {}
+        for u in urls:
+            ident = canonical_identity(u)
+            if not ident:
+                continue
+            plat, vid, _ = ident
+            key_to_urls.setdefault(f"{plat}:{vid}", []).append(u)
+        if not key_to_urls:
             return {}
-        marks = ",".join("?" for _ in candidates)
+        keys = list(key_to_urls)
+        marks = ",".join("?" for _ in keys)
+        result: dict[str, VideoRef] = {}
         with self._connect() as conn:
-            rows = conn.execute(f"""SELECT platform,video_id,title,url,duration,cid FROM videos
-                                 WHERE platform='bilibili' AND url IN ({marks})
-                                 AND EXISTS (SELECT 1 FROM segments WHERE video_key=videos.key)""", candidates)
-            return {row["url"]: VideoRef(row["platform"], row["video_id"], row["url"], row["title"],
-                                         row["duration"], row["cid"]) for row in rows}
+            rows = conn.execute(
+                f"""SELECT key,platform,video_id,title,url,duration,cid,author,published_at,local_path,ingest_method
+                    FROM videos
+                    WHERE key IN ({marks})
+                    AND EXISTS (SELECT 1 FROM segments WHERE video_key=videos.key)""",
+                keys,
+            ).fetchall()
+            for row in rows:
+                ref = VideoRef(
+                    row["platform"], row["video_id"], row["url"], row["title"],
+                    row["duration"], row["cid"], author=row["author"] or "",
+                    published_at=row["published_at"] or "",
+                    local_path=row["local_path"] or "",
+                    ingest_method=row["ingest_method"] or "",
+                )
+                for orig_url in key_to_urls.get(row["key"], ()):
+                    result[orig_url] = ref
+        return result
 
     def existing_keys(self, keys: list[str]) -> set[str]:
         """Return subset of keys that already have transcripts stored."""
