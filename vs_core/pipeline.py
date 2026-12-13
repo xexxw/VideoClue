@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import wave
 import os
 import re
 import sys
@@ -35,6 +37,28 @@ MEDIA_SUFFIXES = frozenset({
 _ASR_LOCK = threading.RLock()
 _BILI_BVID_RE = re.compile(r"(BV[0-9A-Za-z]{10})", re.I)
 _BILI_PART_RE = re.compile(r"[?&]p=(\d+)")
+
+
+def result_status(result: dict) -> str:
+    if result.get("cancelled"):
+        return "CANCELLED"
+    if not result.get("errors"):
+        return "READY"
+    return "PARTIAL" if result.get("processed") or result.get("skipped") else "FAILED"
+
+
+def _seconds(value, name: str) -> float:
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValidationError(f"{name} must be a non-negative number") from None
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValidationError(f"invalid {name}")
+    return seconds
+
+
+def _quality(video: dict) -> dict:
+    return {field: video[field] for field in ("quality", "coverage", "audio_duration", "transcript_end")}
 
 
 def _select_video_for_url(parsed: ParsedSource, url: str) -> VideoRef:
@@ -157,13 +181,9 @@ class VideoSeekService:
             token = BRIDGE_JOB_ID.set(job_id)
             try:
                 result = run()
-                if result.get("cancelled"):
-                    status = "CANCELLED"
-                elif result.get("errors"):
-                    status = "PARTIAL"
-                else:
-                    status = "READY"
-                entry = {"status": status, "result": result, "error": None}
+                status = result_status(result)
+                error = result["errors"][0] if status == "FAILED" else None
+                entry = {"status": status, "result": result, "error": error}
             except VideoSeekError as exc:
                 entry = {"status": "FAILED", "result": None, "error": exc.as_dict()}
             except Exception as exc:
@@ -389,6 +409,7 @@ class VideoSeekService:
                 },
             )
 
+        known = {} if force else self.store.ingested_urls(unique_urls)
         cancelled = False
         for idx, url in enumerate(unique_urls, 1):
             if self.is_cancelled(job_id):
@@ -396,23 +417,25 @@ class VideoSeekService:
                 break
             report(idx - 1, url)
             try:
-                adapter = resolve(url, self.settings, self.client)
-                parsed = adapter.parse(url)
-                if not parsed.videos:
-                    raise VideoSeekError("no videos resolved from link", url=url[:200])
-                video = _select_video_for_url(parsed, url)
+                video = known.get(url)
+                if video is None:
+                    adapter = resolve(url, self.settings, self.client)
+                    parsed = adapter.parse(url)
+                    if not parsed.videos:
+                        raise VideoSeekError("no videos resolved from link", url=url[:200])
+                    video = _select_video_for_url(parsed, url)
                 if collection_id:
                     video.collection_id = collection_id
                     video.collection_title = title
                     video.page = idx
             except VideoSeekError as exc:
-                errors.append({"url": url, **exc.as_dict()})
+                errors.append({"url": url, "stage": "resolve", **exc.as_dict()})
                 continue
             except Exception as exc:
                 errors.append({"url": url, "code": "unexpected", "message": str(exc)[:300]})
                 continue
 
-            if not force and self.store.has_transcript(video.key):
+            if url in known or (not force and self.store.has_transcript(video.key)):
                 if collection_id:
                     self.store.upsert_video(video)
                     self.store.new_items(collection_id, [video.key])
@@ -420,7 +443,7 @@ class VideoSeekService:
                 continue
 
             try:
-                item = self._process_one(adapter, video, summarize, level, subtitle_only=subtitle_only)
+                item = self._process_one(adapter, video, summarize, level, subtitle_only=subtitle_only, force=force)
                 if collection_id:
                     self.store.new_items(collection_id, [video.key])
                 processed.append(item)
@@ -450,20 +473,19 @@ class VideoSeekService:
     def process_url(
         self, url: str, force: bool = False, summarize: bool = False, level: str = "balanced"
     ) -> dict:
-        adapter = resolve(url, self.settings, self.client)
-        parsed = adapter.parse(url)
+        try:
+            adapter = resolve(url, self.settings, self.client)
+            parsed = adapter.parse(url)
+        except VideoSeekError as exc:
+            exc.context.setdefault("stage", "resolve")
+            raise
         videos = parsed.videos
         if not videos:
             raise VideoSeekError("no videos resolved from link", url=url[:200])
 
         collection_id = parsed.collection_id
         selected = getattr(parsed, "selected", None)
-        single_target = selected is not None and (
-            force
-            or bool(_BILI_PART_RE.search(url))
-            or selected.key not in {v.key for v in parsed.videos}
-        )
-        if single_target:
+        if selected is not None:
             videos = [selected]
             if collection_id:
                 self.store.register_collection(
@@ -486,7 +508,7 @@ class VideoSeekService:
                 skipped.append({"key": video.key, "title": video.title, "reason": "already ingested"})
                 continue
             try:
-                processed.append(self._process_one(adapter, video, summarize, level))
+                processed.append(self._process_one(adapter, video, summarize, level, force=force))
             except VideoSeekError as exc:
                 errors.append({"key": video.key, "title": video.title, **exc.as_dict()})
             except Exception as exc:  # never let one bad video abort a collection
@@ -507,24 +529,26 @@ class VideoSeekService:
 
     def _process_one(
         self, adapter: SourceAdapter, video: VideoRef, summarize: bool, level: str,
-        subtitle_only: bool = False,
+        subtitle_only: bool = False, force: bool = False,
     ) -> dict:
         job_id = uuid.uuid4().hex[:12]
         self._emit(job_id, video.key, "RESOLVE", "PROCESSING", video.title)
         language = "auto"
         source = "platform"
         engine_name = None
+        audio_duration = None
         try:
             segments, language = adapter.fetch_subtitle(video)
             if not segments:
                 raise ASRError("platform returned empty subtitles", key=video.key)
             self._emit(job_id, video.key, "SUBTITLE", "READY", f"{len(segments)} cues")
         except VideoSeekError as exc:
+            exc.context.setdefault("stage", "subtitle")
             self._emit(job_id, video.key, "SUBTITLE", "FAILED", exc.message)
             if subtitle_only or self.settings.asr_engine == "off":
                 raise
             self._emit(job_id, video.key, "AUDIO", "PROCESSING")
-            segments, engine_name = self._transcribe_audio(
+            segments, engine_name, audio_duration = self._transcribe_audio(
                 lambda wav: adapter.fetch_audio(video, wav), language
             )
             source = "asr"
@@ -532,7 +556,9 @@ class VideoSeekService:
         if not segments:
             raise ASRError("no transcript produced", key=video.key)
 
-        count = self.store.save_transcript(video, segments, source, language)
+        count = self.store.save_transcript(video, segments, source, language, force=force,
+                                           audio_duration=audio_duration)
+        stored = self.store.get_video(video.key)
         self._emit(job_id, video.key, "STORE", "READY", f"{count} cues")
 
         summary = None
@@ -543,19 +569,28 @@ class VideoSeekService:
         self._emit(job_id, video.key, "DONE", "READY")
         return {
             "key": video.key, "title": video.title, "segments": count,
-            "source": source, "engine": engine_name, "language": language, "duration": segments[-1].end,
+            "source": source, "engine": engine_name, "language": language, "duration": stored["duration"], **_quality(stored),
             "timestamp_precision": timing_for_engine(engine_name),
             "summary": summary, "job_id": job_id,
         }
 
     def _transcribe_audio(
         self, prepare: Callable[[Path], Path], language: str, engine: ASREngine | None = None,
-    ) -> tuple[list[Segment], str]:
+    ) -> tuple[list[Segment], str, float | None]:
         engine = engine or select_engine(self.settings, language)
         # Limit inference and scratch audio to one job per service process.
         with _ASR_LOCK, tempfile.TemporaryDirectory(prefix="videoclue-") as tmp:
-            wav = prepare(Path(tmp) / "audio.wav")
-            return engine.transcribe(wav, language), engine.name
+            try:
+                wav = prepare(Path(tmp) / "audio.wav")
+            except VideoSeekError as exc:
+                exc.context.setdefault("stage", "audio")
+                raise
+            try:
+                with wave.open(str(wav), "rb") as audio:
+                    duration = audio.getnframes() / audio.getframerate()
+            except (OSError, EOFError, wave.Error):
+                duration = None
+            return engine.transcribe(wav, language), engine.name, duration
 
     def import_media(
         self, path: str | Path, title: str = "", language: str = "auto", force: bool = False,
@@ -592,15 +627,18 @@ class VideoSeekService:
             cached = None if force else self.store.cached_media(video.key, signature)
             if cached:
                 return {**metadata, "title": cached["title"], "duration": cached["duration"],
-                        "segments": cached["segment_count"], "cached": True}
-            segments, _ = self._transcribe_audio(
+                        "segments": cached["segment_count"], "cached": True, **_quality(cached)}
+            segments, _, audio_duration = self._transcribe_audio(
                 lambda wav: normalize_audio(settings, file, wav), language, engine,
             )
             if not segments:
                 raise ASRError("no speech transcript produced", path=str(file))
-            count = self.store.save_transcript(video, segments, "asr", language, media_signature=signature)
+            video.duration = audio_duration or 0
+            count = self.store.save_transcript(video, segments, "asr", language, media_signature=signature,
+                                               audio_duration=audio_duration, force=force)
+            stored = self.store.get_video(video.key)
         return {**metadata, "title": video.title, "segments": count,
-                "duration": segments[-1].end, "cached": False}
+                "duration": stored["duration"], "cached": False, **_quality(stored)}
 
     def import_file(self, path: str | Path, title: str = "") -> dict:
         """Offline ingestion of a local SRT/VTT/JSON/TXT file (also used for smoke tests)."""
@@ -629,30 +667,57 @@ class VideoSeekService:
     # ---- reading ------------------------------------------------------------
     def subtitles(
         self, key: str, group_size: int = 5, limit: int | None = None, offset: int = 0,
+        *, start_seconds: float = 0, end_seconds: float | None = None, compact: bool = False,
     ) -> dict:
+        start = _seconds(start_seconds, "start_seconds")
+        end = None if end_seconds is None else _seconds(end_seconds, "end_seconds")
+        if end is not None and end <= start:
+            raise ValidationError("end_seconds must exceed start_seconds")
         video = self.store.get_video(key)
-        next_offset = None
-        if limit is None:
-            segments = self.store.get_segments(key)
-        else:
-            limit = max(1, min(limit, 200))
-            offset = max(0, offset)
-            segments = self.store.get_segments(key, limit + 1, offset)
-            if len(segments) > limit:
-                next_offset = offset + limit
-                segments.pop()
-        payload = {
-            "video": video,
-            "groups": [g.to_dict() for g in sub.group(segments, group_size)],
-            "segments": [s.to_dict() for s in segments],
-            "summary": self.store.get_summary(key, "balanced"),
-        }
+        offset = max(0, offset)
         if limit is not None:
-            payload.update(offset=offset, next_offset=next_offset)
+            limit = max(1, min(limit, 200))
+        segments = self.store.get_segments(key, limit + 1 if limit else -1, offset,
+                                           start_seconds=start, end_seconds=end)
+        payload = {}
+        if limit:
+            more = len(segments) > limit
+            segments = segments[:limit]
+            payload.update(offset=offset, next_offset=offset + limit if more else None)
+        if compact:
+            payload.update(key=key, quality=video["quality"])
+        else:
+            payload.update(video=video, groups=[g.to_dict() for g in sub.group(segments, group_size)],
+                           summary=self.store.get_summary(key, "balanced"))
+        payload["segments"] = [seg.to_dict() for seg in segments]
         return payload
 
-    def search(self, query: str, key: str | None = None, limit: int = 50) -> list[dict]:
-        return self.store.search(query, key, limit)
+    def search(self, query: str, key: str | None = None, limit: int = 50, *,
+               mode: str = "auto", context_seconds: float = 0, compact: bool = False) -> list[dict]:
+        seconds = _seconds(context_seconds, "context_seconds")
+        hits = self.store.search(query, key, limit, mode)
+        if compact:
+            for hit in hits:
+                hit.pop("snip", None)
+        if not seconds or not hits:
+            return hits
+        # Keep the original hit order. Overlapping windows share one context.
+        owner = None
+        ordered = sorted(enumerate(hits), key=lambda pair: (pair[1]["video_key"], pair[1]["start"]))
+        for index, hit in ordered:
+            left, right = max(0, hit["start"] - seconds), hit["end"] + seconds
+            if owner and owner["video_key"] == hit["video_key"] and left <= owner["context_end"]:
+                owner["context_end"] = max(owner["context_end"], right)
+                hit["context_ref"] = owner["context_id"]
+            else:
+                owner = hit
+                owner.update(context_start=left, context_end=right, context_id=index)
+        for hit in hits:
+            if "context_id" in hit:
+                cues = self.store.get_segments(hit["video_key"], start_seconds=hit["context_start"],
+                                               end_seconds=hit["context_end"])
+                hit["context"] = [cue.to_dict() for cue in cues]
+        return hits
 
     def summarize(self, key: str, level: str = "balanced", force: bool = False) -> dict:
         cached = None if force else self.store.get_summary(key, level)
@@ -709,7 +774,33 @@ class VideoSeekService:
             "citations": [{"start": h["start"], "label": sub.format_time(float(h["start"]))} for h in hits[:20]],
         }
 
-    def export(self, key: str, fmt: str = "srt") -> tuple[str, str]:
+    def export(self, key: str | None = None, fmt: str = "srt", *, collection_id: str | None = None,
+               author: str | None = None, keys: list[str] | None = None) -> tuple[str, str]:
+        if sum(value is not None for value in (key, collection_id, author, keys)) != 1 or not any(
+            (key, collection_id, author, keys)
+        ):
+            raise ValidationError("choose one of key, collection_id, author or keys")
+        if not key:
+            if fmt != "md":
+                raise ValidationError("multi-video export requires md")
+            if keys:
+                if not isinstance(keys, list) or not all(isinstance(k, str) and k for k in keys):
+                    raise ValidationError("keys must be a list of video keys")
+                videos = [self.store.get_video(k) for k in dict.fromkeys(keys)]
+            else:
+                videos = self.store.export_videos(collection_id, author)
+            if not videos:
+                raise NotFound("no videos matched the export")
+            lines = [f"# {author or collection_id or 'VideoClue'}", "", "## 目录", ""]
+            for i, video in enumerate(videos, 1):
+                lines.append(f"{i}. [{video['title']}](#video-{i})")
+            for i, (video, cues) in enumerate(self.store.export_segments(videos), 1):
+                content = sub.to_md(video["title"], cues, video_url=video["url"], section=True)
+                lines.extend(["", f'<a id="video-{i}"></a>', "",
+                              f"## {video['title']}", "",
+                              f"{video['published_at']} · {video['transcript_source']} · {video['quality']}",
+                              "", content])
+            return "\n".join(lines), "text/markdown; charset=utf-8"
         segments = self.store.get_segments(key)
         video = self.store.get_video(key)
         title = video.get("title", key)

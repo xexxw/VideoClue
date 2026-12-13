@@ -415,6 +415,7 @@ class DiscoveryAndBatchTests(unittest.TestCase):
 
             self.assertEqual(r1["status"], "waiting")
             self.assertEqual(r2["status"], "scanned")
+            self.assertTrue(r3["active"])
             self.assertEqual(r3["status"], "confirmed")
             self.assertTrue(r3["authenticated"])
             self.assertEqual(r3["uid"], "888999")
@@ -427,6 +428,16 @@ class DiscoveryAndBatchTests(unittest.TestCase):
             hdr = svc.settings.bili_cookie_header()
             self.assertIn("SESSDATA=secret_sess_val", hdr)
             self.assertIn("bili_jct=csrf_val", hdr)
+
+            external = Path(tmp) / "external.txt"
+            external.write_bytes(b"keep external cookies")
+            poll_responses.append({"code": 0, "data": {"code": 0, "url":
+                                   "https://passport.bilibili.com/?SESSDATA=another_session"}})
+            with patch.dict(os.environ, {"VS_BILI_COOKIES_FILE": str(external)}), \
+                    patch("vs_core.bili_auth.urllib.request.build_opener", return_value=FakeOpener()):
+                confirmed = poll_qr_login(VideoSeekService().settings, "next", wait_seconds=0)
+            self.assertFalse(confirmed["active"])
+            self.assertEqual(external.read_bytes(), b"keep external cookies")
             self.assertIn("DedeUserID=888999", hdr)
 
 

@@ -156,25 +156,30 @@ class AppHandler(BaseHTTPRequestHandler):
                     "error": result["error"],
                     "job": self.service.store.get_job(job_id),
                 })
+            def option(name, default=None):
+                return (query.get(name) or [default])[0]
+
             if path == "/api/subtitles":
                 key = (query.get("key") or [""])[0]
                 if not key:
                     raise ValidationError("key is required")
                 size = int((query.get("group") or ["5"])[0])
-                return self._json(self.service.subtitles(key, size))
+                return self._json(self.service.subtitles(key, size, start_seconds=option("start_seconds", 0),
+                                                         end_seconds=option("end_seconds"), compact=option("compact") == "1"))
             if path == "/api/search":
                 q = (query.get("q") or [""])[0]
                 key = (query.get("key") or [None])[0]
                 limit = int((query.get("limit") or ["50"])[0])
-                return self._json({"hits": self.service.search(q, key, limit)})
+                return self._json({"hits": self.service.search(q, key, limit, mode=option("mode", "auto"),
+                                                          context_seconds=option("context_seconds", 0),
+                                                          compact=option("compact") == "1")})
             if path == "/api/export":
-                key = (query.get("key") or [""])[0]
-                if not key:
-                    raise ValidationError("key is required")
-                fmt = (query.get("fmt") or ["srt"])[0]
+                key = option("key")
+                fmt = option("fmt", "srt" if key else "md")
                 if fmt not in {"srt", "txt", "md"}:
                     raise ValidationError("fmt must be srt, txt or md")
-                text, mime = self.service.export(key, fmt)
+                text, mime = self.service.export(key, fmt, author=option("author"),
+                                                 collection_id=option("collection_id"), keys=query.get("keys"))
                 return self._send(
                     200, text.encode("utf-8"), mime,
                     {"Content-Disposition": f'attachment; filename="{fmt}-export.{fmt}"'},

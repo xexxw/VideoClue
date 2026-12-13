@@ -47,6 +47,9 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "key": {"type": "string"},
+                "start_seconds": {"type": "number", "minimum": 0},
+                "end_seconds": {"type": "number", "exclusiveMinimum": 0},
+                "compact": {"type": "boolean", "description": "Omit duplicate groups and summary"},
                 "group_size": {"type": "integer", "default": 5},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 100},
@@ -59,7 +62,11 @@ TOOLS = [
         "description": "Full-text search across transcripts; returns cues with timestamps.",
         "inputSchema": {
             "type": "object",
-            "properties": {"query": {"type": "string"}, "key": {"type": "string"}, "limit": {"type": "integer", "default": 30}},
+            "properties": {"query": {"type": "string"}, "key": {"type": "string"},
+                           "mode": {"type": "string", "enum": ["auto", "exact", "fuzzy"]},
+                           "context_seconds": {"type": "number", "minimum": 0},
+                           "compact": {"type": "boolean"},
+                           "limit": {"type": "integer", "default": 30}},
             "required": ["query"],
         },
     },
@@ -149,11 +156,12 @@ TOOLS.extend([
            "summarize": {"type": "boolean"},
            "level": {"type": "string", "enum": ["brief", "balanced", "detailed"]}},
           ["urls"]),
-    _tool("export_subtitles", "Export a stored transcript as srt, txt or md (with clickable timestamps); optionally write to out_path.",
-          {"key": _STRING,
-           "fmt": {"type": "string", "enum": ["srt", "txt", "md"], "default": "srt"},
-           "out_path": {"type": "string", "description": "optional absolute file path to write"}},
-          ["key"]),
+    _tool("export_subtitles", "Choose key (srt/txt/md) or one of collection_id, author, keys (Markdown). "
+          "Use out_path for large exports.",
+          {"key": _STRING, "collection_id": _STRING, "author": _STRING,
+           "keys": {"type": "array", "items": _STRING, "minItems": 1},
+           "fmt": {"type": "string", "enum": ["srt", "txt", "md"]},
+           "out_path": _STRING}, []),
     _tool("capture_frame", "Extract a single keyframe image from a local video file or ingested local video key at `seconds`.",
           {"path_or_key": _STRING,
            "seconds": {"type": "number", "minimum": 0},
@@ -208,15 +216,17 @@ def _call(name: str, args: dict, service: VideoSeekService):
         )
         return {"job_id": job}
     if name == "export_subtitles":
-        fmt = str(args.get("fmt") or "srt")
-        text, mime = service.export(args["key"], fmt)
+        key = args.get("key")
+        fmt = str(args.get("fmt") or ("srt" if key else "md"))
+        text, mime = service.export(key, fmt, author=args.get("author"), collection_id=args.get("collection_id"),
+                                    keys=args.get("keys"))
         out_path = str(args.get("out_path") or "").strip()
         if out_path:
             target = Path(out_path).expanduser().resolve()
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text, encoding="utf-8")
-            return {"key": args["key"], "fmt": fmt, "file": str(target), "bytes": len(text.encode("utf-8"))}
-        return {"key": args["key"], "fmt": fmt, "mime": mime, "content": text}
+            return {"key": key, "fmt": fmt, "file": str(target), "bytes": len(text.encode("utf-8"))}
+        return {"key": key, "fmt": fmt, "mime": mime, "content": text}
     if name == "capture_frame":
         return service.capture_frame(args["path_or_key"], float(args["seconds"]), args.get("out_path"))
     if name == "delete_video":
@@ -271,9 +281,12 @@ def _call(name: str, args: dict, service: VideoSeekService):
         return service.import_file(args["path"], args.get("title", ""))
     if name == "get_subtitles":
         return service.subtitles(args["key"], int(args.get("group_size", 5)),
-                                 int(args.get("limit", 100)), int(args.get("offset", 0)))
+                                 int(args.get("limit", 100)), int(args.get("offset", 0)), start_seconds=args.get("start_seconds", 0),
+                                 end_seconds=args.get("end_seconds"), compact=args.get("compact", False))
     if name == "search_subtitles":
-        return {"hits": service.search(args["query"], args.get("key"), int(args.get("limit", 30)))}
+        return {"hits": service.search(args["query"], args.get("key"), int(args.get("limit", 30)),
+                                       mode=args.get("mode", "auto"), context_seconds=args.get("context_seconds", 0),
+                                       compact=args.get("compact", False))}
     if name == "summarize_video":
         return service.summarize(args["key"], args.get("level", "balanced"))
     if name == "batch_summarize":

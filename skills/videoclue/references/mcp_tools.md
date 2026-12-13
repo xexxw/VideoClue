@@ -12,9 +12,9 @@
 | `start_batch_import` | `urls`、可选 `collection_title`/`subtitle_only`/`force`/`summarize` | 后台批量转写筛选后的视频子集并自动归入虚拟合集 |
 | `get_job` | `job_id` | 获取后台任务进度、状态、结果或错误（支持重启后查持久化记录） |
 | `cancel_job` | `job_id` | 协作式取消运行中的批量后台任务 |
-| `search_subtitles` | `query`、可选 `key`、`limit` | 按字幕内容检索时间点 |
-| `get_subtitles` | `key`、可选 `group_size`、`offset`、`limit` | 分页返回带时间戳的字幕 |
-| `export_subtitles` | `key`、可选 `fmt`(`srt`/`txt`/`md`)、`out_path` | 导出字幕文本或直接写入本地文件（MD 自动附可点击原片跳转时间戳） |
+| `search_subtitles` | `query`、可选 `key`、`limit` | 按字幕内容检索时间点，可选 mode(auto/exact/fuzzy)、context_seconds、compact |
+| `get_subtitles` | `key`、可选 `group_size`、`offset`、`limit` | 分页返回带时间戳的字幕，可选 start_seconds、end_seconds、compact |
+| `export_subtitles` | `key`、可选 `fmt`(`srt`/`txt`/`md`)、`out_path` | 多条用 collection_id、author 或 keys 代替 key（仅 md）。导出字幕文本或直接写入本地文件（MD 自动附可点击原片跳转时间戳） |
 | `capture_frame` | `path_or_key`、`seconds`、可选 `out_path` | 用 FFmpeg 按时间戳截取本地视频单帧画面（适合 PPT/图表类视频） |
 | `delete_video` | `key` | 删除已入库视频及其字幕、索引和摘要 |
 | `list_videos` / `list_collections` | 可选 `collection_id`（视频） | 查找已入库的视频和合集 |

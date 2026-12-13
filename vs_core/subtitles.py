@@ -239,13 +239,14 @@ def timestamp_url(video_url: str, seconds: float) -> str:
     return ""
 
 
-def to_md(video_title: str, segments: list[Segment], summary: str = "", video_url: str = "") -> str:
-    parts = [f"# {video_title or 'Untitled'}", ""]
+def to_md(video_title: str, segments: list[Segment], summary: str = "", video_url: str = "",
+          *, section: bool = False) -> str:
+    parts = [] if section else [f"# {video_title or 'Untitled'}", ""]
     if video_url and video_url.startswith(("http://", "https://")):
         parts += [f"> 来源：{video_url}", ""]
     if summary:
         parts += ["## 总结", "", summary, ""]
-    parts += ["## 字幕", ""]
+    parts += ["### 字幕" if section else "## 字幕", ""]
     for s in segments:
         label = format_time(s.start)
         jump = timestamp_url(video_url, s.start)

@@ -1,10 +1,11 @@
 """Bilibili official QR-code login + pure-stdlib QR encoder (PNG & terminal ASCII)."""
 from __future__ import annotations
 
+import hashlib
 import http.cookiejar
 import json
-import os
 import struct
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -361,12 +362,19 @@ def save_bili_cookies(path: Path, cookies: dict[str, tuple[str, int, bool]]) -> 
         if not name or not value:
             continue
         lines.append(_netscape_line(".bilibili.com", name, value, expires=expires, secure=True, httponly=httponly))
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    if os.name != "nt":
-        os.chmod(tmp, 0o600)
-    tmp.replace(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        tmp = Path(handle.name)
+    try:
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return path
+
+
+def qr_path_for_key(settings: Settings, key: str) -> Path:
+    digest = hashlib.sha256(key.encode()).hexdigest()[:20]
+    return settings.data_dir / f"bili_login_{digest}.png"
 
 
 def start_qr_login(settings: Settings, qr_image_path: Path | None = None) -> dict[str, Any]:
@@ -391,7 +399,7 @@ def start_qr_login(settings: Settings, qr_image_path: Path | None = None) -> dic
         raise SourceError("Bilibili QR generate API returned empty url/qrcode_key")
 
     matrix = encode_qr_matrix(qr_url)
-    target = qr_image_path or (settings.data_dir / "bili_login_qr.png")
+    target = qr_image_path or qr_path_for_key(settings, qrcode_key)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(render_qr_png(matrix))
     return {
@@ -463,13 +471,10 @@ def poll_qr_login(
             cookies = _extract_cookies(jar, str(data.get("url") or ""))
             if "SESSDATA" not in cookies:
                 raise SourceError("Bilibili login succeeded but SESSDATA cookie was missing")
-            dest = cookie_dest or (
-                Path(settings.bili_cookies_file).expanduser()
-                if settings.bili_cookies_file
-                else settings.default_bili_cookies_path
-            )
+            dest = cookie_dest or settings.default_bili_cookies_path
             saved = save_bili_cookies(dest, cookies)
-            (settings.data_dir / "bili_login_qr.png").unlink(missing_ok=True)
+            qr_path_for_key(settings, key).unlink(missing_ok=True)
+            active_file = settings.effective_bili_cookies_file()
             uid = cookies.get("DedeUserID", ("", 0, False))[0]
             return {
                 "status": "confirmed",
@@ -477,10 +482,11 @@ def poll_qr_login(
                 "uid": uid or None,
                 "saved_to": str(saved.resolve()),
                 "cookie_names": sorted(cookies),
-                "message": "B站登录成功，Cookie 已保存并立即生效（无需重启连接器）。",
+                "active": bool(active_file and active_file.resolve() == saved.resolve()),
+                "message": "扫码凭据已保存。若配置了外部 Cookie 文件，该文件优先。",
             }
         if poll_code == 86038:
-            (settings.data_dir / "bili_login_qr.png").unlink(missing_ok=True)
+            qr_path_for_key(settings, key).unlink(missing_ok=True)
             return {"status": "expired", "authenticated": False, "message": "二维码已过期，请重新调用 start_bili_login。"}
         status = "scanned" if poll_code == 86090 else "waiting"
         if time.monotonic() >= deadline:

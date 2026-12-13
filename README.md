@@ -132,6 +132,22 @@ python3 -m vs_core doctor --check --require-video                               
 
 ---
 
+## 快速定位和导出字幕
+
+```sh
+videoclue search "人工智能" --mode exact --context 15 --compact
+videoclue subtitles VIDEO_KEY --start 120 --end 180 --compact
+videoclue export --author "作者名" --out 作者总集.md
+videoclue export --collection COLLECTION_ID --out 合集.md
+videoclue export --keys KEY1 KEY2 --out 选集.md
+```
+
+- `process` 处理普通 BV 链接指向的视频或指定分 P。显式 `?season_id=…` 处理整季，挑选多条链接用 `batch-import`。
+- 时间单位为秒，返回与左闭右开区间相交的完整字幕。搜索默认 `auto`，字面无命中才扩展。严格区分大小写用 `exact`，需要补充扩展结果用 `fuzzy`。相交上下文只返回一次，通过 `context_ref` 找同一响应中的 `context_id`。
+- 多条导出使用 Markdown。作者名精确匹配，按发布时间倒序排列。键列表按输入顺序去重。单条仍支持 SRT、TXT 和 Markdown。
+- `coverage` 按末条字幕结束时间与已知时长之比估算。字幕或音频不足 70% 标记 `suspected_partial`，默认保护已覆盖至少 85% 的旧字幕。确认替换用 `--force`。片尾静音也可能触发提示，`complete` 不保证逐字准确，历史或缺少时长的记录可能为 `unknown`。
+- `videoclue bili-login` 保存到数据目录。若返回 `active=false`，请检查优先使用的外部 `VS_BILI_COOKIES_FILE`，扫码不会覆盖该文件。
+
 ## 文档与开发
 
 - [MCP 工具参考](skills/videoclue/references/mcp_tools.md) · [ASR 选型与更新流程](skills/videoclue/references/asr_selection.md) · [本地模型配置](docs/asr-profiles.md) · [验证记录](docs/validation.md)

@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-from .errors import NotFound
+from .errors import NotFound, ValidationError
 from .models import Segment, VideoRef, format_time
 
 _SCHEMA = """
@@ -144,10 +144,15 @@ class Store:
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA)
+            conn.execute("BEGIN IMMEDIATE")  # Serialize additive migrations across processes.
             self._ensure_columns(conn, "videos", {
                 "author": "TEXT NOT NULL DEFAULT ''",
                 "published_at": "TEXT NOT NULL DEFAULT ''",
                 "description": "TEXT NOT NULL DEFAULT ''",
+                "quality": "TEXT NOT NULL DEFAULT 'unknown'",
+                "coverage": "REAL",
+                "audio_duration": "REAL",
+                "transcript_end": "REAL",
             })
             self._ensure_columns(conn, "jobs", {
                 "progress_json": "TEXT NOT NULL DEFAULT ''",
@@ -277,8 +282,28 @@ class Store:
 
     # ---- transcripts -------------------------------------------------------
     def save_transcript(self, video: VideoRef, segments: list[Segment], source: str, language: str = "",
-                        *, media_signature: str | None = None) -> int:
+                        *, media_signature: str | None = None, force: bool = False,
+                        audio_duration: float | None = None) -> int:
         with self._connect() as conn:
+            # Serialize the quality comparison and replacement across processes.
+            conn.execute("BEGIN IMMEDIATE")
+            old = conn.execute("SELECT duration,coverage FROM videos WHERE key=?", (video.key,)).fetchone()
+            # Unknown durations used to be filled from the last cue, not the media.
+            known_duration = old and old["coverage"] is not None and video.platform != "local"
+            expected = video.duration or (old["duration"] if known_duration else 0)
+            end = max((seg.end for seg in segments), default=0.0)
+            coverage = min(end / expected, 1.0) if expected else None
+            quality = "unknown" if coverage is None else "complete"
+            measured = end if audio_duration is None else min(end, audio_duration)
+            if expected and measured < expected * 0.70:
+                quality = "suspected_partial"
+                if old and not force:
+                    previous = conn.execute("SELECT MAX(end) FROM segments WHERE video_key=?",
+                                            (video.key,)).fetchone()[0]
+                    if previous and previous >= 0.85 * expected:
+                        raise ValidationError("Shorter transcript rejected. Use force to replace it.",
+                                              reason="previous_transcript_kept", coverage=coverage,
+                                              quality=quality, stage="store")
             self._upsert_video(conn, video, source, language)
             conn.execute("DELETE FROM media_cache WHERE video_key=?", (video.key,))
             if media_signature and segments:
@@ -303,37 +328,73 @@ class Store:
                     "INSERT INTO segments_fts(rowid,text,video_key,start) "
                     "SELECT id,text,video_key,start FROM segments WHERE video_key=?", (video.key,),
                 )
-            seg_end = segments[-1].end if segments else 0.0
-            row = conn.execute("SELECT duration FROM videos WHERE key=?", (video.key,)).fetchone()
-            stored_dur = float(row["duration"] or 0.0) if row else 0.0
-            resolved_duration = float(video.duration or 0.0) or stored_dur or seg_end
             conn.execute(
-                "UPDATE videos SET transcript_source=?, language=?, duration=?, updated_at=? WHERE key=?",
-                (source, language, resolved_duration, _now(), video.key),
+                """UPDATE videos SET duration=?, coverage=?, quality=?, audio_duration=?, transcript_end=?
+                   WHERE key=?""",
+                (expected or end, coverage, quality, audio_duration, end, video.key),
             )
         return len(segments)
 
     def cached_media(self, key: str, signature: str) -> dict | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT title, language, duration, segment_count FROM videos "
+                "SELECT title, language, duration, segment_count, quality, coverage, audio_duration, transcript_end FROM videos "
                 "JOIN media_cache ON videos.key=media_cache.video_key WHERE key=? AND signature=?",
                 (key, signature),
             ).fetchone()
         return dict(row) if row else None
 
-    def get_segments(self, key: str, limit: int = -1, offset: int = 0) -> list[Segment]:
+    def get_segments(self, key: str, limit: int = -1, offset: int = 0, *,
+                     start_seconds: float = 0, end_seconds: float | None = None) -> list[Segment]:
+        sql = "SELECT start,end,text,speaker FROM segments WHERE video_key=?"
+        params = [key]
+        if start_seconds:
+            sql += " AND end>?"
+            params.append(start_seconds)
+        if end_seconds is not None:
+            sql += " AND start<?"
+            params.append(end_seconds)
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT start,end,text,speaker FROM segments WHERE video_key=? ORDER BY start,id LIMIT ? OFFSET ?",
-                (key, limit, offset),
-            ).fetchall()
+            rows = conn.execute(sql + " ORDER BY start,id LIMIT ? OFFSET ?", [*params, limit, offset]).fetchall()
         return [Segment(r["start"], r["end"], r["text"], r["speaker"]) for r in rows]
+
+    def export_segments(self, videos: list[dict]) -> Iterator[tuple[dict, list[Segment]]]:
+        # One connection per export, with only one transcript materialized at a time.
+        with self._connect() as conn:
+            for video in videos:
+                rows = conn.execute("SELECT start,end,text,speaker FROM segments "
+                                    "WHERE video_key=? ORDER BY start,id", (video["key"],))
+                yield video, [Segment(*row) for row in rows]
+
+    def export_videos(self, collection_id: str | None, author: str | None) -> list[dict]:
+        if collection_id:
+            sql = """SELECT * FROM videos WHERE collection_id=? OR key IN
+                     (SELECT video_key FROM collection_items WHERE collection_id=?) ORDER BY page,key"""
+            params = (collection_id, collection_id)
+        else:
+            sql = "SELECT * FROM videos WHERE author=? ORDER BY published_at DESC,key"
+            params = (author,)
+        with self._connect() as conn:
+            return [dict(row) for row in conn.execute(sql, params)]
 
     def has_transcript(self, key: str) -> bool:
         with self._connect() as conn:
             row = conn.execute("SELECT 1 FROM segments WHERE video_key=? LIMIT 1", (key,)).fetchone()
         return row is not None
+
+    def ingested_urls(self, urls: list[str]) -> dict[str, VideoRef]:
+        # Only trust canonical Bilibili links. Playlists and redirects may change target.
+        candidates = [u for u in urls if re.fullmatch(
+            r"https://www\.bilibili\.com/video/(?:BV[0-9A-Za-z]{10}|av\d+)(?:\?p=\d+)?", u)]
+        if not candidates:
+            return {}
+        marks = ",".join("?" for _ in candidates)
+        with self._connect() as conn:
+            rows = conn.execute(f"""SELECT platform,video_id,title,url,duration,cid FROM videos
+                                 WHERE platform='bilibili' AND url IN ({marks})
+                                 AND EXISTS (SELECT 1 FROM segments WHERE video_key=videos.key)""", candidates)
+            return {row["url"]: VideoRef(row["platform"], row["video_id"], row["url"], row["title"],
+                                         row["duration"], row["cid"]) for row in rows}
 
     def existing_keys(self, keys: list[str]) -> set[str]:
         """Return subset of keys that already have transcripts stored."""
@@ -390,7 +451,10 @@ class Store:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def search(self, query: str, video_key: str | None = None, limit: int = 50) -> list[dict]:
+    def search(self, query: str, video_key: str | None = None, limit: int = 50,
+               mode: str = "auto") -> list[dict]:
+        if mode not in ("auto", "exact", "fuzzy"):
+            raise ValidationError("mode must be auto, exact or fuzzy")
         query = (query or "").strip()
         if not query:
             return []
@@ -399,11 +463,24 @@ class Store:
 
         def add(row: sqlite3.Row) -> None:
             item = dict(row)
+            item["match_type"] = "exact" if query in item["text"] else "expanded"
             item.setdefault("snip", item["text"])
             results.setdefault((item["video_key"], item["start"], item["text"]), item)
 
         with self._connect() as conn:
-            if self.fts_enabled:
+            # Literal substring lookup first, including punctuation, % and _.
+            exact_sql = "SELECT video_key,start,end,text FROM segments WHERE instr(text,?)>0"
+            params = [query]
+            if video_key:
+                exact_sql += " AND video_key=?"
+                params.append(video_key)
+            if self.fts_enabled and self.fts_tokenizer == "trigram" and len(query) >= 3 and "\x00" not in query:
+                exact_sql += " AND id IN (SELECT rowid FROM segments_fts WHERE segments_fts MATCH ?)"
+                params.append('"' + query.replace('"', '""') + '"')
+            for row in conn.execute(exact_sql + " LIMIT ?", [*params, limit]):
+                add(row)
+            expand = mode == "fuzzy" or (mode == "auto" and not results)
+            if expand and self.fts_enabled and len(results) < limit:
                 match_expr = _fts_match(query)
                 if match_expr:
                     try:
@@ -421,11 +498,13 @@ class Store:
                             add(row)
                     except sqlite3.OperationalError:
                         pass  # unexpected MATCH failure -> term expansion below
-            for term in _search_terms(query):
+            terms = _search_terms(query) if expand else []
+            for term in terms:
                 if len(results) >= limit:
                     break
-                sql = "SELECT video_key,start,end,text,text AS snip FROM segments WHERE text LIKE ?"
-                params = [f"%{term}%"]
+                sql = "SELECT video_key,start,end,text,text AS snip FROM segments WHERE text LIKE ? ESCAPE '!'"
+                literal = term.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+                params = [f"%{literal}%"]
                 if video_key:
                     sql += " AND video_key=?"
                     params.append(video_key)

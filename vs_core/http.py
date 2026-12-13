@@ -51,7 +51,9 @@ class HttpClient:
                 last_error = exc
             if attempt < retries:
                 time.sleep(0.4 * (attempt + 1))
-        raise SourceError("upstream request failed", url=url, detail=str(last_error))
+        retryable = not isinstance(last_error, urllib.error.HTTPError) or last_error.code >= 500
+        raise SourceError("upstream request failed", url=url, detail=str(last_error),
+                          stage="request", retryable=retryable)
 
     def get_json(self, url: str, params: dict | None = None, headers: dict | None = None) -> Any:
         raw = self.request(url, params=params, headers=headers)

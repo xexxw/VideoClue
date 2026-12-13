@@ -102,8 +102,14 @@ def build_parser() -> argparse.ArgumentParser:
     subs.add_argument("key")
     subs.add_argument("--group", type=int, default=5)
 
+    subs.add_argument("--start", type=float, default=0)
+    subs.add_argument("--end", type=float)
+    subs.add_argument("--compact", action="store_true")
     search = sub.add_parser("search", help="search transcripts")
     search.add_argument("query")
+    search.add_argument("--mode", choices=["auto", "exact", "fuzzy"], default="auto")
+    search.add_argument("--context", type=float, default=0)
+    search.add_argument("--compact", action="store_true")
     search.add_argument("--key", default=None)
     search.add_argument("--limit", type=int, default=30)
 
@@ -122,7 +128,10 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("--key", default=None)
 
     export = sub.add_parser("export", help="export srt/txt/md")
-    export.add_argument("key")
+    export.add_argument("key", nargs="?")
+    export.add_argument("--collection")
+    export.add_argument("--author")
+    export.add_argument("--keys", nargs="+")
     export.add_argument("--fmt", default="md", choices=["srt", "txt", "md"])
     export.add_argument("--out", default=None)
 
@@ -188,6 +197,8 @@ def dispatch(args) -> None:
                 print(res["message"], file=sys.stderr, flush=True)
                 last_status = res["status"]
             if time.monotonic() >= deadline:
+                if not qr_path:
+                    Path(started["qr_image"]).unlink(missing_ok=True)
                 out({"status": "timeout", "authenticated": False, "message": "等待扫码超时，请重试 bili-login。"})
                 return 1
     if args.cmd == "doctor":
@@ -209,12 +220,12 @@ def dispatch(args) -> None:
         out(result)
         return
 
-    from .pipeline import VideoSeekService
+    from .pipeline import VideoSeekService, result_status
     service = VideoSeekService()
     if args.cmd == "process":
         result = service.process_url(args.url, args.force, args.summarize, args.level)
         out(result)
-        return 1 if (result.get("errors") and not result.get("processed") and not result.get("skipped")) else 0
+        return 1 if result_status(result) == "FAILED" else 0
     elif args.cmd == "discover":
         out(service.discover(args.url, args.limit, args.since, args.min_duration, args.max_duration))
     elif args.cmd == "batch-import":
@@ -223,7 +234,7 @@ def dispatch(args) -> None:
             subtitle_only=args.subtitle_only, summarize=args.summarize, level=args.level,
         )
         out(result)
-        return 1 if (result.get("errors") and not result.get("processed") and not result.get("skipped")) else 0
+        return 1 if result_status(result) == "FAILED" else 0
     elif args.cmd == "delete":
         out(service.delete_video(args.key))
     elif args.cmd == "import-file":
@@ -233,9 +244,9 @@ def dispatch(args) -> None:
     elif args.cmd == "videos":
         out(service.videos(args.collection))
     elif args.cmd == "subtitles":
-        out(service.subtitles(args.key, args.group))
+        out(service.subtitles(args.key, args.group, start_seconds=args.start, end_seconds=args.end, compact=args.compact))
     elif args.cmd == "search":
-        out(service.search(args.query, args.key, args.limit))
+        out(service.search(args.query, args.key, args.limit, mode=args.mode, context_seconds=args.context, compact=args.compact))
     elif args.cmd == "summary":
         out(service.summarize(args.key, args.level, args.force))
     elif args.cmd == "batch":
@@ -243,7 +254,7 @@ def dispatch(args) -> None:
     elif args.cmd == "ask":
         out(service.ask(args.question, args.key))
     elif args.cmd == "export":
-        text, _ = service.export(args.key, args.fmt)
+        text, _ = service.export(args.key, args.fmt, collection_id=args.collection, author=args.author, keys=args.keys)
         target = Path(args.out) if args.out else Path(f"export.{args.fmt}")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")

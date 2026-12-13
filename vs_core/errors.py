@@ -14,7 +14,12 @@ class VideoSeekError(Exception):
         self.context = context
 
     def as_dict(self) -> dict[str, Any]:
-        return {**self.context, "code": self.code, "message": self.message}
+        detail = {**self.context, "code": self.code, "message": self.message}
+        if self.code != "internal_error":
+            detail.setdefault("retryable", self.code == "rate_limited")
+            if self.code == "asr_error":
+                detail.setdefault("stage", "asr")
+        return detail
 
 
 class ConfigError(VideoSeekError):

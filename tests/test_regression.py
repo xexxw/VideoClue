@@ -41,6 +41,7 @@ def service_env(tmp: str) -> dict:
         "VS_LLM_API_KEY": "",
         "VS_LLM_MODEL": "",
         "VS_BILI_SESSDATA": "",
+        "VS_BILI_COOKIES_FILE": "",
     }
 
 
