@@ -200,11 +200,10 @@ class VideoSeekService:
     def on_progress(self, fn: ProgressFn) -> None:
         self._listeners.append(fn)
 
-    def _emit(
+    def _notify_listeners(
         self, job_id: str, key: str, stage: str, status: str, message: str = "",
         progress: dict | None = None,
     ) -> None:
-        self.store.set_job(job_id, key, stage, status, message, progress=progress)
         event = {"job_id": job_id, "key": key, "stage": stage, "status": status, "message": message}
         if progress is not None:
             event["progress"] = progress
@@ -213,6 +212,13 @@ class VideoSeekService:
                 fn(event)
             except Exception:
                 pass  # a broken SSE client must not break processing
+
+    def _emit(
+        self, job_id: str, key: str, stage: str, status: str, message: str = "",
+        progress: dict | None = None,
+    ) -> None:
+        self.store.set_job(job_id, key, stage, status, message, progress=progress)
+        self._notify_listeners(job_id, key, stage, status, message, progress)
 
     # ---- async jobs ---------------------------------------------------------
     def process_url_async(
@@ -245,15 +251,24 @@ class VideoSeekService:
             finally:
                 BRIDGE_JOB_ID.reset(token)
             try:
-                with self._job_lock:
-                    self._job_results[job_id] = entry
-                    self._job_cancels.pop(job_id, None)
                 result = entry["result"] or {}
                 message = (entry["error"] or {}).get("message", "")
                 if "processed" in result:
                     message = f"{len(result['processed'])} processed, {len(result.get('errors', []))} failed"
-                self._emit(job_id, label, "DONE", entry["status"], message, progress=entry)
+                # Persist terminal status to SQLite and publish in-memory atomically under _job_lock,
+                # so callers never observe PROCESSING after SQLite DONE nor unlink the DB while set_job runs.
+                with self._job_lock:
+                    try:
+                        self.store.set_job(job_id, label, "DONE", entry["status"], message, progress=entry)
+                    finally:
+                        self._job_results[job_id] = entry
+                        self._job_cancels.pop(job_id, None)
+                self._notify_listeners(job_id, label, "DONE", entry["status"], message, entry)
             finally:
+                with self._job_lock:
+                    if self._job_results.get(job_id, {}).get("status") == "PROCESSING":
+                        self._job_results[job_id] = entry
+                    self._job_cancels.pop(job_id, None)
                 self._job_slots.release()
 
         try:
